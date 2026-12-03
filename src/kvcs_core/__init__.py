@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
+from kvcs_core import ops, views
 from kvcs_core.citations import citation_closure
 from kvcs_core.decisions import (
     DecisionClient,
@@ -52,6 +53,7 @@ from kvcs_core.models import (
     StagingResult,
     ToolResponseMeta,
 )
+from kvcs_core.ops import make_source_span
 from kvcs_core.profile import (
     GENERIC_PROFILE,
     AuthorityPolicy,
@@ -80,11 +82,30 @@ from kvcs_core.projector import (
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
 from kvcs_core.store import ContentPurgeHook, KvcsRepository
 from kvcs_core.tools import KvcsToolSession, build_resume_compact
+from kvcs_core.views import (
+    AssertionTransitionView,
+    AssertionView,
+    DocumentRetractionView,
+    DocumentSupersessionView,
+    DocumentVersionView,
+    EntityNameView,
+    EntityStateEntryView,
+    EntityView,
+    IdentityLinkView,
+    MentionBindingView,
+    MentionView,
+    ProjectedStateView,
+    ScopeCitationView,
+    ScopeView,
+    project_view,
+)
 
 __all__ = [
     "BUDGET_TIERS",
     "GENERIC_PROFILE",
     "KVCS_SCHEMA_VERSION",
+    "AssertionTransitionView",
+    "AssertionView",
     "AuthorKind",
     "AuthorityPolicy",
     "BindingStatus",
@@ -99,6 +120,12 @@ __all__ = [
     "DecisionQuestion",
     "DecisionResult",
     "DoctorReport",
+    "DocumentRetractionView",
+    "DocumentSupersessionView",
+    "DocumentVersionView",
+    "EntityNameView",
+    "EntityStateEntryView",
+    "EntityView",
     "FederatedWorkspace",
     "GenericSpanPolicy",
     "GenericSplitPolicy",
@@ -106,13 +133,16 @@ __all__ = [
     "GraphOp",
     "Horizon",
     "HorizonPolicy",
+    "IdentityLinkView",
     "JustificationRef",
     "JustificationRelation",
     "KvcsRepository",
     "KvcsToolSession",
     "KvcsUri",
     "LlmChatCallable",
+    "MentionBindingView",
     "MentionKind",
+    "MentionView",
     "Ontology",
     "OpKind",
     "OpenAiCompatChatClient",
@@ -120,8 +150,11 @@ __all__ = [
     "PremiseKind",
     "Profile",
     "ProjectedState",
+    "ProjectedStateView",
+    "ScopeCitationView",
     "ScopeKind",
     "ScopeStatus",
+    "ScopeView",
     "SimpleAuthorityPolicy",
     "SourceSpan",
     "SpanPolicy",
@@ -139,14 +172,18 @@ __all__ = [
     "format_kvcs_uri",
     "get_profile",
     "make_mention_id",
+    "make_source_span",
     "new_ulid",
+    "ops",
     "parse_kvcs_uri",
     "parse_strict_json_object",
     "project_local_state",
     "project_state",
+    "project_view",
     "register_profile",
     "registered_profile_ids",
     "run_doctor",
     "select_closed_edges",
     "sha256_hex",
+    "views",
 ]
