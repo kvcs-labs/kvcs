@@ -31,6 +31,7 @@ from kvcs_core.projector import (
     project_state_from_conn,
     resolve_revision,
 )
+from kvcs_core.retrieval import extract_indexable_records
 from kvcs_core.schema import KVCS_SCHEMA_VERSION, SCHEMA_SQL, open_kvcs_db
 
 VALID_CLOSE_STATUSES: frozenset[str] = frozenset(
@@ -141,6 +142,8 @@ class KvcsRepository:
         self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
         self.profile = profile or GENERIC_PROFILE
         self._purge_hooks: list[ContentPurgeHook | Callable[..., Any]] = []
+        self._index_hooks: list[Any] = []
+        self._last_commit_index_purges: int = 0
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -1057,7 +1060,125 @@ class KvcsRepository:
                     ),
                 )
 
-        return self.get_commit(commit_id)
+        commit_rec = self.get_commit(commit_id)
+        self._last_commit_index_purges = self._notify_index_hooks_on_commit(commit_rec, ops_raw)
+        return commit_rec
+
+    def _extract_retraction_targets(
+        self, ops_raw: Sequence[Mapping[str, Any]]
+    ) -> list[tuple[str, str, str]]:
+        """Collect ``(doc_id, version, version_key)`` tuples from ``RETRACT_DOCUMENT`` ops."""
+        targets: list[tuple[str, str, str]] = []
+        for op in ops_raw:
+            op_kind = str(op.get("op_kind") or "")
+            payload = op.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            if op_kind == OpKind.RETRACT_DOCUMENT:
+                doc_id = str(payload["doc_id"])
+                version = str(payload["version"])
+                targets.append((doc_id, version, document_version_key(doc_id, version)))
+            elif op_kind == OpKind.CORRECT_COMMIT:
+                reps = payload.get("replacement_ops")
+                if isinstance(reps, Sequence) and not isinstance(reps, (str, bytes)):
+                    targets.extend(
+                        self._extract_retraction_targets(
+                            [r for r in reps if isinstance(r, Mapping)]
+                        )
+                    )
+        return targets
+
+    def _notify_index_hooks_on_commit(
+        self,
+        commit_rec: CommitRecord,
+        ops_raw: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Notify registered retriever index hooks after SQLite commit completion."""
+        if not self._index_hooks:
+            return 0
+        records = extract_indexable_records(commit_rec, ops_raw)
+        retractions = self._extract_retraction_targets(ops_raw)
+        index_purges = 0
+        for hook in self._index_hooks:
+            hook.on_commit(commit=commit_rec, records=records)
+            for r_doc_id, r_version, r_vkey in retractions:
+                res = hook.on_retract(
+                    repo_id=commit_rec.repo_id,
+                    doc_id=r_doc_id,
+                    version=r_version,
+                    version_key=r_vkey,
+                )
+                if isinstance(res, bool):
+                    index_purges += int(res)
+                elif isinstance(res, int):
+                    index_purges += res
+        return index_purges
+
+    def register_index_hook(self, hook: Any) -> None:
+        """Register a ``RetrieverIndexHook`` notified on commit and document retraction.
+
+        Args:
+            hook: Object implementing ``on_commit``, ``on_retract``, and ``search``.
+
+        Raises:
+            ValueError: If *hook* is ``None``.
+        """
+        if hook is None:
+            raise ValueError("hook must not be None")
+        self._index_hooks.append(hook)
+
+    def backfill_index_hook(self, hook: Any, *, rev: str = "refs/heads/main") -> int:
+        """Replay existing commits along *rev* lineage into a ``RetrieverIndexHook``.
+
+        Commits are replayed in deterministic topological order so subsequent retractions
+        purge earlier indexed records cleanly.
+
+        Args:
+            hook: Target ``RetrieverIndexHook`` to populate.
+            rev: Git-style ref or commit ID defining the lineage to replay.
+
+        Returns:
+            Total number of ``IndexableRecord`` items emitted across replayed commits.
+
+        Raises:
+            ValueError: If *hook* is ``None`` or *rev* is unknown.
+        """
+        if hook is None:
+            raise ValueError("hook must not be None")
+        tip = resolve_revision(self.conn, rev)
+        chain = collect_ancestor_chain(self.conn, tip)
+        repo_id = self.meta().get("repo_id", "")
+        indexed_count = 0
+        for crow in chain:
+            cid = str(crow["commit_id"])
+            commit_rec = self.get_commit(cid)
+            op_rows = self.conn.execute(
+                "SELECT op_id, op_kind, scope_id, target_id, payload_json, evidence_json "
+                "FROM commit_ops WHERE commit_id = ? ORDER BY op_order ASC",
+                (cid,),
+            ).fetchall()
+            ops_raw = [
+                {
+                    "op_id": str(r["op_id"]),
+                    "op_kind": str(r["op_kind"]),
+                    "scope_id": str(r["scope_id"]),
+                    "target_id": str(r["target_id"]),
+                    "payload": json.loads(str(r["payload_json"])),
+                    "evidence": json.loads(str(r["evidence_json"])),
+                }
+                for r in op_rows
+            ]
+            records = extract_indexable_records(commit_rec, ops_raw)
+            hook.on_commit(commit=commit_rec, records=records)
+            indexed_count += len(records)
+            for r_doc_id, r_version, r_vkey in self._extract_retraction_targets(ops_raw):
+                hook.on_retract(
+                    repo_id=repo_id,
+                    doc_id=r_doc_id,
+                    version=r_version,
+                    version_key=r_vkey,
+                )
+        return indexed_count
 
     def register_purge_hook(self, hook: ContentPurgeHook | Callable[..., Any]) -> None:
         """Register an external storage purge callback executed upon document retraction."""
@@ -1109,6 +1230,7 @@ class KvcsRepository:
             branch_name=branch_name,
             slot=slot,
         )
+        index_purges = self._last_commit_index_purges
         purges: list[dict[str, Any]] = []
         if content_removed:
             repo_id = self.meta().get("repo_id", "")
@@ -1145,4 +1267,5 @@ class KvcsRepository:
             "version_key": vkey,
             "content_removed": content_removed,
             "purges": purges,
+            "index_purges": index_purges,
         }

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
-from kvcs_core import ingest, ops, qcce, views
+from kvcs_core import ingest, ops, qcce, retrieval, views
 from kvcs_core.citations import citation_closure
 from kvcs_core.decisions import (
     DecisionClient,
@@ -98,6 +98,14 @@ from kvcs_core.qcce import (
     build_closure_bundle,
     compile_rule_ir,
 )
+from kvcs_core.retrieval import (
+    HorizonFilteredRetriever,
+    IndexableRecord,
+    InMemoryLexicalRetriever,
+    RetrieverIndexHook,
+    SeedCandidate,
+    extract_indexable_records,
+)
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
 from kvcs_core.store import ContentPurgeHook, KvcsRepository
 from kvcs_core.tools import KvcsToolSession, build_resume_compact
@@ -154,8 +162,11 @@ __all__ = [
     "GraphDiff",
     "GraphOp",
     "Horizon",
+    "HorizonFilteredRetriever",
     "HorizonPolicy",
     "IdentityLinkView",
+    "InMemoryLexicalRetriever",
+    "IndexableRecord",
     "IngestionRejectedError",
     "IngestionReport",
     "JustificationRef",
@@ -179,10 +190,12 @@ __all__ = [
     "QcceSynthesisResult",
     "QueryIR",
     "QueryMode",
+    "RetrieverIndexHook",
     "ScopeCitationView",
     "ScopeKind",
     "ScopeStatus",
     "ScopeView",
+    "SeedCandidate",
     "SimpleAuthorityPolicy",
     "SourceSpan",
     "SpanPolicy",
@@ -201,6 +214,7 @@ __all__ = [
     "diff_states",
     "document_version_key",
     "export_state",
+    "extract_indexable_records",
     "format_kvcs_uri",
     "get_profile",
     "ingest",
@@ -216,6 +230,7 @@ __all__ = [
     "qcce",
     "register_profile",
     "registered_profile_ids",
+    "retrieval",
     "run_doctor",
     "select_closed_edges",
     "sha256_hex",
