@@ -51,6 +51,8 @@ def _verify_prefix_non_interference(
     *,
     ordinals_filter: set[int] | None = None,
     max_horizons: int = 0,
+    profile: Any = None,
+    registry: Any = None,
 ) -> int:
     all_ordinals = [
         int(r["reveal_ordinal"])
@@ -213,7 +215,12 @@ def _verify_prefix_non_interference(
                 continue
 
             full_state = project_state_from_conn(
-                conn, rev="refs/heads/main", max_reveal_ordinal=h, use_checkpoints=False
+                conn,
+                profile=profile,
+                registry=registry,
+                rev="refs/heads/main",
+                max_reveal_ordinal=h,
+                use_checkpoints=False,
             )
             tip_id = (
                 full_state.applied_commit_ids[-1]
@@ -227,7 +234,12 @@ def _verify_prefix_non_interference(
                     (tip_id,),
                 )
             prefix_state = project_state_from_conn(
-                prefix_conn, rev="refs/heads/main", max_reveal_ordinal=None, use_checkpoints=False
+                prefix_conn,
+                profile=profile,
+                registry=registry,
+                rev="refs/heads/main",
+                max_reveal_ordinal=None,
+                use_checkpoints=False,
             )
             checked += 1
             if full_state.state_hash() != prefix_state.state_hash():
@@ -384,6 +396,8 @@ def _verify_char_prefix_non_interference(
     *,
     max_cutoffs: int = 64,
     min_ordinal: int | None = None,
+    profile: Any = None,
+    registry: Any = None,
 ) -> int:
     """Verify P-SPOILER-09 non-interference at character-offset granularity.
 
@@ -440,6 +454,10 @@ def _verify_char_prefix_non_interference(
         (str(r["commit_id"]), str(r["parent_id"]), int(r["parent_order"]))
         for r in conn.execute("SELECT commit_id, parent_id, parent_order FROM commit_parents")
     ]
+    main_scope_row = conn.execute(
+        "SELECT scope_id, scope_kind, parent_scope_id, opened_commit_id, status, label "
+        "FROM scopes WHERE scope_id = 'scope:main'"
+    ).fetchone()
     checked = 0
     for ordinal, char_cutoff in sorted_cutoffs:
         included = [c for c in chain if int(c["reveal_ordinal"]) <= ordinal]
@@ -448,6 +466,8 @@ def _verify_char_prefix_non_interference(
         included_ids = {str(c["commit_id"]) for c in included}
         full_state = project_state_from_conn(
             conn,
+            profile=profile,
+            registry=registry,
             rev="refs/heads/main",
             max_reveal_ordinal=ordinal,
             max_char_end=char_cutoff,
@@ -514,12 +534,26 @@ def _verify_char_prefix_non_interference(
                         """,
                         op_tuples,
                     )
+                if (
+                    main_scope_row is not None
+                    and str(main_scope_row["opened_commit_id"]) in included_ids
+                ):
+                    mem_conn.execute(
+                        """
+                        INSERT INTO scopes(
+                            scope_id, scope_kind, parent_scope_id, opened_commit_id, status, label
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        tuple(main_scope_row),
+                    )
                 mem_conn.execute(
                     "INSERT INTO refs(ref_name, ref_kind, commit_id) VALUES (?, ?, ?)",
                     ("refs/heads/main", "branch", str(included[-1]["commit_id"])),
                 )
             prefix_state = project_state_from_conn(
                 mem_conn,
+                profile=profile,
+                registry=registry,
                 rev="refs/heads/main",
                 use_checkpoints=False,
                 use_cache=False,
@@ -571,6 +605,8 @@ def run_doctor(
         A doctor report with all violations and audit counters.
     """
     conn = repo.conn
+    repo_profile = getattr(repo, "profile", None)
+    repo_registry = getattr(repo, "registry", None)
     meta = repo.meta()
     edition_key = meta.get("edition_key", "")
     if block_texts is None and spine_texts is not None:
@@ -760,7 +796,13 @@ def run_doctor(
         and not _has_cycle(dag_adj)
     ):
         full_state = project_state_from_conn(
-            conn, rev="refs/heads/main", use_checkpoints=False, use_cache=True, read_only=True
+            conn,
+            profile=repo_profile,
+            registry=repo_registry,
+            rev="refs/heads/main",
+            use_checkpoints=False,
+            use_cache=True,
+            read_only=True,
         )
         for aid, ast in full_state.assertions.items():
             subj = str(ast["subject_id"])
@@ -910,7 +952,13 @@ def run_doctor(
                 }
             )
             continue
-        replayed = project_state_from_conn(conn, rev=cid, use_checkpoints=False)
+        replayed = project_state_from_conn(
+            conn,
+            profile=repo_profile,
+            registry=repo_registry,
+            rev=cid,
+            use_checkpoints=False,
+        )
         if replayed.state_hash() != str(ck["state_hash"]):
             violations.append(
                 {
@@ -944,6 +992,8 @@ def run_doctor(
                 violations,
                 ordinals_filter=delta_ordinals,
                 max_horizons=max_horizons,
+                profile=repo_profile,
+                registry=repo_registry,
             )
             if check_horizons
             else 0
@@ -954,6 +1004,8 @@ def run_doctor(
                 violations,
                 max_cutoffs=max_char_cutoffs,
                 min_ordinal=min_delta_ord,
+                profile=repo_profile,
+                registry=repo_registry,
             )
             if check_char_cutoffs and not _has_cycle(dag_adj)
             else 0

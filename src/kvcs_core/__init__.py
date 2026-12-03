@@ -64,6 +64,7 @@ from kvcs_core.models import (
 )
 from kvcs_core.ops import make_source_span
 from kvcs_core.profile import (
+    DEFAULT_REGISTRY,
     GENERIC_PROFILE,
     AuthorityPolicy,
     GenericSpanPolicy,
@@ -73,12 +74,15 @@ from kvcs_core.profile import (
     Ontology,
     OrdinalHorizonPolicy,
     Profile,
+    ProfileMismatchError,
+    ProfileRegistry,
     SimpleAuthorityPolicy,
     SpanPolicy,
     SplitPolicy,
     get_profile,
     register_profile,
     registered_profile_ids,
+    validate_profile_compatibility,
 )
 from kvcs_core.projector import (
     ProjectedState,
@@ -129,6 +133,7 @@ from kvcs_core.views import (
 
 __all__ = [
     "BUDGET_TIERS",
+    "DEFAULT_REGISTRY",
     "GENERIC_PROFILE",
     "KVCS_SCHEMA_VERSION",
     "AssertionTransitionView",
@@ -184,6 +189,8 @@ __all__ = [
     "OrdinalHorizonPolicy",
     "PremiseKind",
     "Profile",
+    "ProfileMismatchError",
+    "ProfileRegistry",
     "ProjectedState",
     "ProjectedStateView",
     "QccePipeline",
@@ -236,5 +243,6 @@ __all__ = [
     "sha256_hex",
     "span_for_substring",
     "to_source_span",
+    "validate_profile_compatibility",
     "views",
 ]

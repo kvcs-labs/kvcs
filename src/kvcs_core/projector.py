@@ -16,7 +16,13 @@ from typing import Any
 
 from kvcs_core.ids import canonical_json, document_version_key, sha256_hex
 from kvcs_core.models import GraphDiff, OpKind
-from kvcs_core.profile import GENERIC_PROFILE, Profile, get_profile
+from kvcs_core.profile import (
+    DEFAULT_REGISTRY,
+    GENERIC_PROFILE,
+    Profile,
+    ProfileRegistry,
+    validate_profile_compatibility,
+)
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
 
 _PROJECTION_CACHE_LOCK = threading.Lock()
@@ -722,6 +728,39 @@ def _select_documents(state: ProjectedState, policy: Any, as_of: str | None) -> 
     state.documents = selected
 
 
+def _resolve_conn_profile(
+    conn: sqlite3.Connection,
+    *,
+    profile: Profile | None = None,
+    registry: ProfileRegistry | None = None,
+) -> Profile:
+    """Resolve the active profile for *conn*, validating stored metadata on lookup."""
+    if profile is not None:
+        return profile
+    active_registry = registry or DEFAULT_REGISTRY
+    rows = conn.execute(
+        "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
+    ).fetchall()
+    meta_map = {str(r["key"]): str(r["value"]) for r in rows}
+    if "profile_id" in meta_map:
+        stored_id = meta_map["profile_id"]
+        stored_ver = meta_map.get("profile_version", "")
+    else:
+        stored_id = GENERIC_PROFILE.profile_id
+        stored_ver = meta_map.get("profile_version", GENERIC_PROFILE.profile_version)
+    resolved = active_registry.get(stored_id, expected_version=stored_ver or None)
+    validate_profile_compatibility(stored_id, stored_ver, resolved)
+    return resolved
+
+
+def _main_scope_title(conn: sqlite3.Connection) -> str:
+    """Return the recorded ``scope:main`` label or the neutral ``Main Scope`` default."""
+    row = conn.execute("SELECT label FROM scopes WHERE scope_id = 'scope:main'").fetchone()
+    if row is not None and str(row["label"]):
+        return str(row["label"])
+    return "Main Scope"
+
+
 def _repo_cache_key(
     conn: sqlite3.Connection,
     *,
@@ -732,6 +771,7 @@ def _repo_cache_key(
     scope_filter: str | None,
     use_checkpoints: bool,
     profile_id: str,
+    profile_version: str,
 ) -> tuple[Any, ...]:
     meta_row = conn.execute("SELECT value FROM repo_meta WHERE key = 'repo_id'").fetchone()
     repo_id = str(meta_row["value"]) if meta_row is not None else ""
@@ -758,6 +798,7 @@ def _repo_cache_key(
         scope_filter,
         use_checkpoints,
         profile_id,
+        profile_version,
         ckpt_sig,
     )
 
@@ -766,6 +807,7 @@ def project_state_from_conn(
     conn: sqlite3.Connection,
     *,
     profile: Profile | None = None,
+    registry: ProfileRegistry | None = None,
     rev: str = "refs/heads/main",
     max_reveal_ordinal: int | None = None,
     max_char_end: int | None = None,
@@ -780,6 +822,8 @@ def project_state_from_conn(
     Args:
         conn: Open SQLite connection.
         profile: Domain profile; when omitted, resolve ``profile_id`` from ``repo_meta``.
+        registry: Optional isolated :class:`ProfileRegistry` used when *profile* is
+            omitted (defaults to :data:`DEFAULT_REGISTRY`).
         rev: Git-style ref or commit ID to project.
         max_reveal_ordinal: Optional disclosure horizon ordinal.
         max_char_end: Optional character-level horizon.
@@ -795,9 +839,7 @@ def project_state_from_conn(
     Returns:
         The projected state.
     """
-    if profile is None:
-        row = conn.execute("SELECT value FROM repo_meta WHERE key = 'profile_id'").fetchone()
-        profile = get_profile(str(row["value"]) if row is not None else GENERIC_PROFILE.profile_id)
+    profile = _resolve_conn_profile(conn, profile=profile, registry=registry)
     if as_of is not None:
         try:
             as_of = date.fromisoformat(str(as_of)).isoformat()
@@ -815,6 +857,7 @@ def project_state_from_conn(
             scope_filter=scope_filter,
             use_checkpoints=use_checkpoints,
             profile_id=profile.profile_id,
+            profile_version=profile.profile_version,
         )
         with _PROJECTION_CACHE_LOCK:
             cached_entry = _PROJECTION_CACHE.get(cache_key)
@@ -864,7 +907,7 @@ def project_state_from_conn(
                 "scope_id": "scope:main",
                 "scope_kind": "main",
                 "parent_scope_id": None,
-                "title": "Main Storyline",
+                "title": _main_scope_title(conn),
                 "status": "active",
                 "opened_commit_id": str(chain[0]["commit_id"]) if chain else tip_commit_id,
                 "reveal_ordinal": 0,
@@ -1016,6 +1059,7 @@ def project_state(
     return project_state_from_conn(
         _as_conn(repo_or_conn),
         profile=getattr(repo_or_conn, "profile", None),
+        registry=getattr(repo_or_conn, "registry", None),
         rev=rev,
         max_reveal_ordinal=max_reveal_ordinal,
         max_char_end=max_char_end,
@@ -1042,6 +1086,7 @@ def project_local_state(
     max_char_end: int | None = None,
     as_of: str | None = None,
     scope_filter: str | None = None,
+    registry: ProfileRegistry | None = None,
 ) -> ProjectedState:
     """Project only requested entities, assertions, and documents via indexed SQL lookups.
 
@@ -1049,10 +1094,11 @@ def project_local_state(
     while guaranteeing exact field parity with ``project_state`` for the requested targets.
     """
     conn = _as_conn(repo_or_conn)
-    profile = getattr(repo_or_conn, "profile", None)
-    if profile is None:
-        row = conn.execute("SELECT value FROM repo_meta WHERE key = 'profile_id'").fetchone()
-        profile = get_profile(str(row["value"]) if row is not None else GENERIC_PROFILE.profile_id)
+    profile = _resolve_conn_profile(
+        conn,
+        profile=getattr(repo_or_conn, "profile", None),
+        registry=registry or getattr(repo_or_conn, "registry", None),
+    )
     if as_of is not None:
         try:
             as_of = date.fromisoformat(str(as_of)).isoformat()
@@ -1185,7 +1231,7 @@ def project_local_state(
                 "scope_id": "scope:main",
                 "scope_kind": "main",
                 "parent_scope_id": None,
-                "title": "Main Storyline",
+                "title": _main_scope_title(conn),
                 "status": "active",
                 "opened_commit_id": str(chain[0]["commit_id"]) if chain else tip_commit_id,
                 "reveal_ordinal": 0,
@@ -1296,6 +1342,7 @@ def compute_tms_impact_set(
         proj = project_state_from_conn(
             conn,
             profile=getattr(repo_or_conn, "profile", None),
+            registry=getattr(repo_or_conn, "registry", None),
             rev=rev or "refs/heads/main",
             max_reveal_ordinal=max_reveal_ordinal,
             as_of=as_of,

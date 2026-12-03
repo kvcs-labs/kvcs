@@ -8,6 +8,7 @@ registered by the consuming application before a repository is opened.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -385,27 +386,172 @@ GENERIC_PROFILE = Profile(
     ),
 )
 
-_PROFILES: dict[str, Profile] = {GENERIC_PROFILE.profile_id: GENERIC_PROFILE}
+
+class ProfileMismatchError(ValueError):
+    """Raised when a repository is opened with an incompatible profile ID or version."""
 
 
-def register_profile(profile: Profile) -> None:
-    """Register a profile so repositories can be reopened by ``profile_id``."""
-    existing = _PROFILES.get(profile.profile_id)
-    if existing is not None and existing != profile:
-        raise ValueError(f"profile_id {profile.profile_id!r} is already registered")
-    _PROFILES[profile.profile_id] = profile
+def validate_profile_compatibility(
+    stored_profile_id: str,
+    stored_profile_version: str,
+    profile: Profile,
+    *,
+    allow_version_upgrade: bool = False,
+) -> None:
+    """Validate that *profile* is compatible with recorded repository metadata.
+
+    Args:
+        stored_profile_id: Profile ID recorded in ``repo_meta``.
+        stored_profile_version: Profile version recorded in ``repo_meta``.
+        profile: Candidate profile supplied to open or project the repository.
+        allow_version_upgrade: When ``True``, allow a matching ``profile_id`` with a
+            different ``profile_version``.
+
+    Raises:
+        ProfileMismatchError: If ``profile_id`` differs, or if ``profile_version``
+            differs and ``allow_version_upgrade`` is ``False``.
+    """
+    if stored_profile_id != profile.profile_id:
+        raise ProfileMismatchError(
+            f"Repository profile mismatch: stored {stored_profile_id!r} "
+            f"(version {stored_profile_version!r}), got {profile.profile_id!r} "
+            f"(version {profile.profile_version!r})"
+        )
+    if (
+        stored_profile_version
+        and stored_profile_version != profile.profile_version
+        and not allow_version_upgrade
+    ):
+        raise ProfileMismatchError(
+            f"Profile {profile.profile_id!r} version mismatch: repository stores "
+            f"{stored_profile_version!r}, got {profile.profile_version!r}"
+        )
 
 
-def get_profile(profile_id: str) -> Profile:
-    """Resolve a registered profile or fail closed."""
-    try:
-        return _PROFILES[profile_id]
-    except KeyError as exc:
-        raise ValueError(
-            f"Unknown KVCS profile {profile_id!r}; register it before opening the repository"
-        ) from exc
+class ProfileRegistry:
+    """Thread-safe, isolated registry mapping ``profile_id`` to ``Profile`` instances."""
+
+    def __init__(self, *, include_generic: bool = True) -> None:
+        """Initialize an isolated profile registry.
+
+        Args:
+            include_generic: When ``True`` (default), seed the registry with
+                :data:`GENERIC_PROFILE`.
+        """
+        self._lock = threading.RLock()
+        self._profiles: dict[str, Profile] = {}
+        if include_generic:
+            self._profiles[GENERIC_PROFILE.profile_id] = GENERIC_PROFILE
+
+    def register(self, profile: Profile, *, replace: bool = False) -> Profile:
+        """Register *profile* in this registry.
+
+        Args:
+            profile: Domain profile contract to register.
+            replace: When ``True``, overwrite an existing entry with the same
+                ``profile_id`` even if it differs.
+
+        Returns:
+            The registered :class:`Profile`.
+
+        Raises:
+            ValueError: If ``profile_id`` is already registered with a different
+                profile and ``replace`` is ``False``.
+        """
+        with self._lock:
+            existing = self._profiles.get(profile.profile_id)
+            if existing is not None and existing != profile and not replace:
+                raise ValueError(f"profile_id {profile.profile_id!r} is already registered")
+            self._profiles[profile.profile_id] = profile
+            return profile
+
+    def get(
+        self,
+        profile_id: str,
+        *,
+        expected_version: str | None = None,
+    ) -> Profile:
+        """Resolve a registered profile or fail closed.
+
+        Args:
+            profile_id: Registered profile identifier to resolve.
+            expected_version: Optional expected ``profile_version``; when provided and
+                different from the registered profile, raises
+                :class:`ProfileMismatchError`.
+
+        Returns:
+            The matching :class:`Profile`.
+
+        Raises:
+            ValueError: If ``profile_id`` is not registered.
+            ProfileMismatchError: If ``expected_version`` does not match.
+        """
+        with self._lock:
+            try:
+                profile = self._profiles[profile_id]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Unknown KVCS profile {profile_id!r}; register it before opening "
+                    "the repository"
+                ) from exc
+        if expected_version is not None and profile.profile_version != expected_version:
+            raise ProfileMismatchError(
+                f"Profile {profile_id!r} version mismatch: expected "
+                f"{expected_version!r}, found {profile.profile_version!r}"
+            )
+        return profile
+
+    def has(self, profile_id: str) -> bool:
+        """Return ``True`` when *profile_id* is registered."""
+        with self._lock:
+            return profile_id in self._profiles
+
+    def profile_ids(self) -> tuple[str, ...]:
+        """Return registered profile IDs in stable sorted order."""
+        with self._lock:
+            return tuple(sorted(self._profiles))
+
+    def clone(self) -> ProfileRegistry:
+        """Return an isolated shallow copy of this registry."""
+        with self._lock:
+            cloned = ProfileRegistry(include_generic=False)
+            cloned._profiles = dict(self._profiles)
+            return cloned
+
+
+DEFAULT_REGISTRY = ProfileRegistry()
+
+
+def register_profile(profile: Profile, *, replace: bool = False) -> Profile:
+    """Register a profile in :data:`DEFAULT_REGISTRY` so repositories can reopen by ID.
+
+    Args:
+        profile: Domain profile contract to register.
+        replace: When ``True``, replace an existing entry with the same ``profile_id``.
+
+    Returns:
+        The registered :class:`Profile`.
+    """
+    return DEFAULT_REGISTRY.register(profile, replace=replace)
+
+
+def get_profile(
+    profile_id: str,
+    *,
+    expected_version: str | None = None,
+) -> Profile:
+    """Resolve a profile from :data:`DEFAULT_REGISTRY` or fail closed.
+
+    Args:
+        profile_id: Registered profile identifier.
+        expected_version: Optional expected ``profile_version``.
+
+    Returns:
+        The matching :class:`Profile`.
+    """
+    return DEFAULT_REGISTRY.get(profile_id, expected_version=expected_version)
 
 
 def registered_profile_ids() -> tuple[str, ...]:
-    """Return registered profile IDs in stable order."""
-    return tuple(sorted(_PROFILES))
+    """Return registered profile IDs from :data:`DEFAULT_REGISTRY` in stable order."""
+    return DEFAULT_REGISTRY.profile_ids()

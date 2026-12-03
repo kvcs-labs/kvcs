@@ -3,6 +3,7 @@
 | Document                                           | Purpose                                                       |
 | -------------------------------------------------- | ------------------------------------------------------------- |
 | [architecture.md](architecture.md)                 | Kernel boundaries and the write-path contract                 |
+| [profiles.md](profiles.md)                         | Domain profile contracts, `ProfileRegistry`, and upgrades     |
 | [invariants.md](invariants.md)                     | Structural invariants and their tests                         |
 | [typed-ops.md](typed-ops.md)                       | Typed 18-OpKind builders, source spans, and read views        |
 | [ingestion-and-qcce.md](ingestion-and-qcce.md)     | Deterministic chunking, ingestion, and QCCE closure pipeline  |
