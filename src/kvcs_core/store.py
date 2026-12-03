@@ -25,7 +25,13 @@ from kvcs_core.models import (
     ScopeStatus,
     StagingResult,
 )
-from kvcs_core.profile import GENERIC_PROFILE, Profile, get_profile
+from kvcs_core.profile import (
+    DEFAULT_REGISTRY,
+    GENERIC_PROFILE,
+    Profile,
+    ProfileRegistry,
+    validate_profile_compatibility,
+)
 from kvcs_core.projector import (
     collect_ancestor_chain,
     project_state_from_conn,
@@ -129,7 +135,7 @@ class ContentPurgeHook(Protocol):
 
 
 class KvcsRepository:
-    """Durable SQLite event-sourced repository for narrative graph construction (ADR-044)."""
+    """Durable SQLite event-sourced repository for KVCS graph construction (ADR-044)."""
 
     def __init__(
         self,
@@ -137,10 +143,21 @@ class KvcsRepository:
         db_path: Path | str,
         *,
         profile: Profile | None = None,
+        registry: ProfileRegistry | None = None,
     ) -> None:
+        """Initialize an open repository wrapper.
+
+        Args:
+            conn: Open SQLite connection.
+            db_path: Path to the SQLite file or ``":memory:"``.
+            profile: Active domain profile contract (defaults to :data:`GENERIC_PROFILE`).
+            registry: Isolated :class:`ProfileRegistry` bound to this repository instance
+                (defaults to :data:`DEFAULT_REGISTRY`).
+        """
         self.conn = conn
         self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
         self.profile = profile or GENERIC_PROFILE
+        self.registry = registry or DEFAULT_REGISTRY
         self._purge_hooks: list[ContentPurgeHook | Callable[..., Any]] = []
         self._index_hooks: list[Any] = []
         self._last_commit_index_purges: int = 0
@@ -156,19 +173,73 @@ class KvcsRepository:
         self.close()
 
     @classmethod
-    def open(cls, db_path: Path | str, *, profile: Profile | None = None) -> KvcsRepository:
-        """Open an existing KVCS SQLite database.
+    def open(
+        cls,
+        db_path: Path | str,
+        *,
+        profile: Profile | None = None,
+        registry: ProfileRegistry | None = None,
+        allow_version_upgrade: bool = False,
+    ) -> KvcsRepository:
+        """Open an existing KVCS SQLite database with fail-closed profile checks.
 
-        When *profile* is omitted, the profile recorded in ``repo_meta`` is resolved from
-        the registry. A consumer must register its profile process-wide before opening.
+        Args:
+            db_path: Path to the SQLite database file.
+            profile: Optional explicit profile contract. Even when supplied, it is
+                validated against the ``profile_id`` and ``profile_version`` recorded in
+                ``repo_meta``.
+            registry: Optional :class:`ProfileRegistry` used to resolve ``profile_id``
+                when *profile* is omitted (defaults to :data:`DEFAULT_REGISTRY`).
+            allow_version_upgrade: When ``True``, allow reopening a repository whose
+                ``profile_id`` matches with a different ``profile_version``, updating
+                ``repo_meta['profile_version']`` safely.
+
+        Returns:
+            An open :class:`KvcsRepository`.
+
+        Raises:
+            ProfileMismatchError: If the stored ``profile_id`` or ``profile_version``
+                is incompatible with the resolved or supplied profile.
+            ValueError: If the stored ``profile_id`` is not registered in the registry.
         """
+        active_registry = registry or DEFAULT_REGISTRY
         conn = open_kvcs_db(db_path)
-        if profile is None:
-            row = conn.execute("SELECT value FROM repo_meta WHERE key = 'profile_id'").fetchone()
-            profile = get_profile(
-                str(row["value"]) if row is not None else GENERIC_PROFILE.profile_id
+        try:
+            meta_rows = conn.execute(
+                "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
+            ).fetchall()
+            meta_map = {str(r["key"]): str(r["value"]) for r in meta_rows}
+            if "profile_id" in meta_map:
+                stored_id = meta_map["profile_id"]
+                stored_ver = meta_map.get("profile_version", "")
+            else:
+                stored_id = GENERIC_PROFILE.profile_id
+                stored_ver = meta_map.get("profile_version", GENERIC_PROFILE.profile_version)
+
+            if profile is None:
+                profile = active_registry.get(
+                    stored_id,
+                    expected_version=None if allow_version_upgrade else (stored_ver or None),
+                )
+
+            validate_profile_compatibility(
+                stored_id,
+                stored_ver,
+                profile,
+                allow_version_upgrade=allow_version_upgrade,
             )
-        return cls(conn, db_path, profile=profile)
+
+            if allow_version_upgrade and stored_ver != profile.profile_version:
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO repo_meta(key, value) "
+                        "VALUES ('profile_version', ?)",
+                        (profile.profile_version,),
+                    )
+        except Exception:
+            conn.close()
+            raise
+        return cls(conn, db_path, profile=profile, registry=active_registry)
 
     @classmethod
     def init(
@@ -179,16 +250,39 @@ class KvcsRepository:
         edition_key: str,
         body_winnow_fingerprint: str = "",
         profile: Profile | None = None,
+        registry: ProfileRegistry | None = None,
+        register_in_registry: bool = False,
+        default_scope_label: str = "Main Scope",
     ) -> KvcsRepository:
-        """Create and initialize a fresh KVCS SQLite repository with root commit c0."""
+        """Create and initialize a fresh KVCS SQLite repository with root commit ``c0``.
+
+        Args:
+            db_path: Destination SQLite database path or ``":memory:"``.
+            work_id: Stable logical work identifier.
+            edition_key: Primary source or edition identifier.
+            body_winnow_fingerprint: Optional content fingerprint recorded in metadata.
+            profile: Domain profile contract (defaults to :data:`GENERIC_PROFILE`).
+            registry: Optional :class:`ProfileRegistry` bound to the repository instance.
+            register_in_registry: When ``True``, register *profile* into *registry* (or
+                :data:`DEFAULT_REGISTRY` if *registry* is omitted) without polluting other
+                registries.
+            default_scope_label: Display label for the root ``scope:main`` scope.
+
+        Returns:
+            A newly initialized :class:`KvcsRepository`.
+        """
         if not work_id or not edition_key:
             raise ValueError("work_id and edition_key must be non-empty")
+        active_registry = registry or DEFAULT_REGISTRY
         profile = profile or GENERIC_PROFILE
+        if register_in_registry:
+            active_registry.register(profile)
         conn = open_kvcs_db(db_path)
         conn.executescript(SCHEMA_SQL)
-        repo = cls(conn, db_path, profile=profile)
+        repo = cls(conn, db_path, profile=profile, registry=active_registry)
         existing = conn.execute("SELECT key FROM repo_meta WHERE key = 'repo_id'").fetchone()
         if existing is not None:
+            conn.close()
             raise ValueError(f"KVCS repository already initialized at {db_path}")
 
         repo_id = f"repo_{sha256_hex(work_id)[:16]}"
@@ -239,9 +333,9 @@ class KvcsRepository:
                 """
                 INSERT INTO scopes(
                     scope_id, scope_kind, parent_scope_id, opened_commit_id, status, label
-                ) VALUES ('scope:main', 'main', NULL, ?, 'active', 'Main Storyline')
+                ) VALUES ('scope:main', 'main', NULL, ?, 'active', ?)
                 """,
-                (root_commit_id,),
+                (root_commit_id, default_scope_label),
             )
             conn.executemany(
                 "INSERT INTO refs(ref_name, ref_kind, commit_id) VALUES (?, ?, ?)",
@@ -371,6 +465,59 @@ class KvcsRepository:
                     }
                 )
         return unlocked
+
+    def register_conditional_ops(
+        self,
+        *,
+        entry_id: str,
+        required_tokens: Sequence[str],
+        ops: Sequence[GraphOp | dict[str, Any]],
+        message: str,
+    ) -> None:
+        """Persist a conditional operation bundle unlocked when all *required_tokens* exist.
+
+        Args:
+            entry_id: Unique identifier for the conditional operation entry.
+            required_tokens: Non-empty sequence of prerequisite completion tokens.
+            ops: Graph operations released once all *required_tokens* are satisfied.
+            message: Human-readable description of the conditional bundle.
+
+        Raises:
+            ValueError: If *required_tokens* is empty.
+        """
+        if not required_tokens:
+            raise ValueError("conditional_ops requires at least one required token")
+        self.register_bridge_commit(
+            bridge_id=entry_id,
+            required_chapters=required_tokens,
+            ops=ops,
+            message=message,
+        )
+
+    def list_unlocked_conditional_ops(
+        self,
+        tokens: set[str] | frozenset[str] | Sequence[str],
+    ) -> list[dict[str, Any]]:
+        """Return conditional operation bundles whose ``required_tokens`` are all in *tokens*.
+
+        Args:
+            tokens: Set or sequence of completed prerequisite tokens.
+
+        Returns:
+            Sorted list of unlocked entry dictionaries with keys ``entry_id``,
+            ``required_tokens``, ``ops``, and ``message``.
+        """
+        token_set = set(tokens)
+        entries = self.list_unlocked_bridge_commits(token_set)
+        return [
+            {
+                "entry_id": entry["bridge_id"],
+                "required_tokens": entry["required_chapters"],
+                "ops": entry["ops"],
+                "message": entry["message"],
+            }
+            for entry in entries
+        ]
 
     def list_scopes(self) -> list[dict[str, Any]]:
         """List registered Narrative Scopes."""
@@ -1040,7 +1187,13 @@ class KvcsRepository:
         depth = max(len(chain) - 1, 0)
         on_interval = cfg.interval_commits > 0 and depth > 0 and depth % cfg.interval_commits == 0
         if cfg.enabled and (on_interval or chapter_boundary):
-            state = project_state_from_conn(self.conn, rev=commit_id, use_checkpoints=True)
+            state = project_state_from_conn(
+                self.conn,
+                profile=self.profile,
+                registry=self.registry,
+                rev=commit_id,
+                use_checkpoints=True,
+            )
             blob = zstd.compress(canonical_json(state.to_canonical_dict()).encode("utf-8"))
             with self.conn:
                 self.conn.execute(

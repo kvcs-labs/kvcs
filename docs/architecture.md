@@ -1,6 +1,6 @@
 # Kernel architecture
 
-Status: **Proposed** · Phase B extraction
+Status: **Implemented** · Kernel v0.1.0
 
 ## Boundary
 
@@ -20,9 +20,12 @@ The kernel owns state, provenance, correction, and horizon projection. It does n
 parsing, prompt design, model routing, retrieval ranking, or product UX.
 
 A `Profile` (`kvcs_core.profile`) supplies the ontology, span syntax, mention identity,
-and horizon ordering. `GENERIC_PROFILE` is the default; a consumer registers a domain
-profile before opening a repository. The repository records `profile_id` and
-`profile_version` and resolves them fail-closed on reopen.
+split behavior, authority precedence, and horizon ordering. `GENERIC_PROFILE` is the
+default; a consumer registers domain profiles in an isolated `ProfileRegistry` (or the
+process-wide `DEFAULT_REGISTRY` via `register_profile`). The repository records
+`profile_id` and `profile_version` in `repo_meta` and validates compatibility fail-closed
+on reopen (raising `ProfileMismatchError` on mismatch unless `allow_version_upgrade=True`
+for matching `profile_id` upgrades). See [profiles.md](profiles.md).
 
 ## Write path
 

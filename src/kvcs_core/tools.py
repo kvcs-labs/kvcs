@@ -47,6 +47,8 @@ def build_resume_compact(
     """
     state = project_state_from_conn(
         repo.conn,
+        profile=getattr(repo, "profile", None),
+        registry=getattr(repo, "registry", None),
         rev="refs/heads/main",
         max_reveal_ordinal=max_reveal_ordinal,
     )
@@ -277,6 +279,8 @@ class KvcsToolSession:
         q = query.strip().lower()
         state = project_state_from_conn(
             self.repo.conn,
+            profile=getattr(self.repo, "profile", None),
+            registry=getattr(self.repo, "registry", None),
             rev="refs/heads/main",
             max_reveal_ordinal=self.max_reveal_ordinal,
             max_char_end=self.max_char_end,
@@ -429,6 +433,8 @@ class KvcsToolSession:
         if object_id.startswith("ent_"):
             state_h = project_state_from_conn(
                 conn,
+                profile=getattr(self.repo, "profile", None),
+                registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
                 max_reveal_ordinal=self.max_reveal_ordinal,
                 max_char_end=self.max_char_end,
@@ -495,6 +501,8 @@ class KvcsToolSession:
         if mode == "scope":
             state_a = project_state_from_conn(
                 self.repo.conn,
+                profile=getattr(self.repo, "profile", None),
+                registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
                 max_reveal_ordinal=self.max_reveal_ordinal,
                 max_char_end=self.max_char_end,
@@ -502,6 +510,8 @@ class KvcsToolSession:
             )
             state_b = project_state_from_conn(
                 self.repo.conn,
+                profile=getattr(self.repo, "profile", None),
+                registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
                 max_reveal_ordinal=self.max_reveal_ordinal,
                 max_char_end=self.max_char_end,
@@ -520,12 +530,16 @@ class KvcsToolSession:
                         )
                     return project_state_from_conn(
                         self.repo.conn,
+                        profile=getattr(self.repo, "profile", None),
+                        registry=getattr(self.repo, "registry", None),
                         rev="refs/heads/main",
                         max_reveal_ordinal=ord_val,
                         max_char_end=self.max_char_end,
                     )
                 return project_state_from_conn(
                     self.repo.conn,
+                    profile=getattr(self.repo, "profile", None),
+                    registry=getattr(self.repo, "registry", None),
                     rev=spec,
                     max_reveal_ordinal=self.max_reveal_ordinal,
                     max_char_end=self.max_char_end,

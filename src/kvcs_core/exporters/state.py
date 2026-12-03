@@ -61,6 +61,8 @@ def export_state(
 
     state = project_state_from_conn(
         conn,
+        profile=getattr(repo, "profile", None),
+        registry=getattr(repo, "registry", None),
         rev=rev,
         max_reveal_ordinal=max_reveal_ordinal,
         as_of=as_of,

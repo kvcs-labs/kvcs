@@ -8,8 +8,8 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 
 `KvcsRepository` owns SQLite persistence, staging validation, commit sealing, branches, tags, bridge commits, and document retraction purge hooks.
 
-- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None) -> KvcsRepository`
-- `KvcsRepository.open(db_path, *, profile=None) -> KvcsRepository`
+- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope") -> KvcsRepository`
+- `KvcsRepository.open(db_path, *, profile=None, registry=None, allow_version_upgrade=False) -> KvcsRepository`
 - `repo.close() -> None` (context manager supported via `with KvcsRepository.open(...) as repo:`)
 - `repo.meta() -> dict[str, str]`
 - `repo.head_commit(branch_name="main") -> CommitRecord`
@@ -21,8 +21,10 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 - `repo.create_tag(tag_name, *, rev="HEAD") -> str`
 - `repo.stage_ops(ops, *, slot="default", branch_name="main", base_commit_id=None) -> StagingResult`
 - `repo.commit(*, message, reveal_ordinal, reveal_char_end=None, stage=CommitStage.STAGE1, author_kind=AuthorKind.LLM, author_id="worker", primary_scope_id="scope:main", branch_name="main", slot="default", extra_parents=(), chapter_boundary=False, checkpoint_config=None) -> CommitRecord`
-- `repo.register_bridge_commit(*, bridge_id, required_chapters, ops, message) -> None`
-- `repo.list_unlocked_bridge_commits(read_chapters) -> list[dict[str, Any]]`
+- `repo.register_conditional_ops(*, entry_id, required_tokens, ops, message) -> None`
+- `repo.list_unlocked_conditional_ops(tokens) -> list[dict[str, Any]]`
+- `repo.register_bridge_commit(*, bridge_id, required_chapters, ops, message) -> None` (legacy alias)
+- `repo.list_unlocked_bridge_commits(read_chapters) -> list[dict[str, Any]]` (legacy alias)
 - `repo.register_purge_hook(hook: ContentPurgeHook | Callable[..., Any]) -> None`
 - `repo.register_index_hook(hook: RetrieverIndexHook | Any) -> None`
 - `repo.backfill_index_hook(hook: RetrieverIndexHook | Any, *, rev="refs/heads/main") -> int`
@@ -55,8 +57,8 @@ See [typed-ops.md](typed-ops.md) for the full field contract of `make_source_spa
 
 - `ProjectedState`: raw materialized projection container (`to_canonical_dict()`, `from_checkpoint_dict(...)`, `state_hash()`).
 - `project_state(repo_or_conn, *, rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None, use_checkpoints=True, use_cache=True, read_only=False) -> ProjectedState`
-- `project_state_from_conn(conn, *, profile=None, ...) -> ProjectedState`
-- `project_local_state(repo_or_conn, *, entity_ids=(), assertion_ids=(), doc_ids=(), rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None) -> ProjectedState`
+- `project_state_from_conn(conn, *, profile=None, registry=None, ...) -> ProjectedState`
+- `project_local_state(repo_or_conn, *, entity_ids=(), assertion_ids=(), doc_ids=(), rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None, registry=None) -> ProjectedState`
 - `clear_projection_cache() -> None`
 - `compute_tms_impact_set(repo_or_conn, *, premise_kind, premise_id, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None, hard_relations=("depends_on",), policy="tiered") -> dict[str, Any]`
 - `diff_states(state_a, state_b) -> GraphDiff`
@@ -64,12 +66,15 @@ See [typed-ops.md](typed-ops.md) for the full field contract of `make_source_spa
 
 ## `kvcs_core.profile` — Domain profile contracts
 
+See [profiles.md](profiles.md) for the full policy guide, multi-tenant registry isolation, and version upgrade behavior.
+
 - `Profile`: frozen bundle combining `profile_id`, `profile_version`, `ontology: Ontology`, `span_policy: SpanPolicy`, `horizon_policy: HorizonPolicy`, `split_policy: SplitPolicy`, and `authority_policy: AuthorityPolicy`.
 - `Ontology`: closed/open vocabulary for `entity_types`, `scope_kinds`, `mention_kinds`, and optional `predicates`.
 - `Horizon(ordinal, char_end=None)`: disclosure boundary value object.
 - Default implementations: `GENERIC_PROFILE`, `GenericSpanPolicy`, `OrdinalHorizonPolicy`, `GenericSplitPolicy`, `SimpleAuthorityPolicy`.
 - Protocols: `SpanPolicy`, `HorizonPolicy`, `SplitPolicy`, `AuthorityPolicy`.
-- Registry: `register_profile(profile)`, `get_profile(profile_id)`, `registered_profile_ids()`.
+- Compatibility & isolation: `ProfileMismatchError`, `ProfileRegistry(include_generic=True)` (`.register`, `.get`, `.has`, `.profile_ids`, `.clone`), `DEFAULT_REGISTRY`, `validate_profile_compatibility(stored_profile_id, stored_profile_version, profile, *, allow_version_upgrade=False)`.
+- Global helpers (`DEFAULT_REGISTRY` wrappers): `register_profile(profile, *, replace=False)`, `get_profile(profile_id, *, expected_version=None)`, `registered_profile_ids()`.
 
 ## `kvcs_core.doctor` — Zero-LLM invariant audit
 
