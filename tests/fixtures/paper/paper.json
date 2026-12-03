@@ -1,0 +1,47 @@
+{
+  "doc_id": "arxiv:2601.99999v1",
+  "version": "v1",
+  "title": "A Synthetic Note on Finite Games",
+  "authors": ["A. Author", "B. Author"],
+  "effective_from": "2026-01-01",
+  "authority": "preprint",
+  "license": "CC0-1.0 (synthetic text)",
+  "reference": {
+    "arxiv_id": "2210.02534",
+    "title": "Time travel for knowledge graphs: live queries over RDF change histories",
+    "authors": ["Arcangelo Massari", "Silvio Peroni"],
+    "bibtex_key": "massari2022time"
+  },
+  "blocks": [
+    {
+      "block_id": "abstract",
+      "kind": "abstract",
+      "text": "We study finite games and give a short synthetic proof of equilibrium existence for expository purposes."
+    },
+    {
+      "block_id": "p2:def1",
+      "kind": "definition",
+      "text": "Definition 1. A finite game is a triple of players, strategies, and payoff functions with finite strategy sets."
+    },
+    {
+      "block_id": "p3:thm1",
+      "kind": "theorem",
+      "text": "Theorem 1. Every finite game with non-empty finite strategy sets has a mixed-strategy equilibrium."
+    },
+    {
+      "block_id": "p4:lem1",
+      "kind": "lemma",
+      "text": "Lemma 1. Every finite game has a compact convex mixed-strategy space."
+    },
+    {
+      "block_id": "p5:proof1",
+      "kind": "proof",
+      "text": "Proof. Apply the finite product construction and then Brouwer's fixed-point theorem."
+    },
+    {
+      "block_id": "p6:refs",
+      "kind": "references",
+      "text": "References. Massari and Peroni, Time travel for knowledge graphs, arXiv:2210.02534."
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the leading v"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.parse.outputs.version }}
+      tag_name: ${{ steps.parse.outputs.tag_name }}
+      target_ref: ${{ steps.parse.outputs.target_ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/v{0}', inputs.version) || github.ref }}
+      - name: Parse version
+        id: parse
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a valid semver tag (vX.Y.Z)"
+            exit 1
+          fi
+          PY_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n 1)
+          if [ "$VERSION" != "$PY_VERSION" ]; then
+            echo "::error::Tag version '$VERSION' does not match pyproject.toml version '$PY_VERSION'"
+            exit 1
+          fi
+          {
+            echo "version=$VERSION"
+            echo "tag_name=v$VERSION"
+            echo "target_ref=refs/tags/v$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+  test-and-build:
+    name: Test and Build
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.target_ref }}
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Run quality checks
+        run: |
+          uv run --frozen ruff check src tests
+          uv run --frozen ruff format --check src tests
+          uv run --frozen pytest -q
+      - name: Build distributions
+        run: uv build
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kvcs-dist
+          path: dist/*
+
+  publish-pypi:
+    name: Publish PyPI
+    needs: [verify, test-and-build]
+    environment: pypi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvcs-dist
+          path: dist
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: Publish to PyPI
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: uv publish dist/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify, test-and-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kvcs-dist
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ needs.verify.outputs.tag_name }}" \
+            dist/* \
+            --title "kvcs ${{ needs.verify.outputs.tag_name }}" \
+            --generate-notes
