@@ -24,7 +24,9 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 - `repo.register_bridge_commit(*, bridge_id, required_chapters, ops, message) -> None`
 - `repo.list_unlocked_bridge_commits(read_chapters) -> list[dict[str, Any]]`
 - `repo.register_purge_hook(hook: ContentPurgeHook | Callable[..., Any]) -> None`
-- `repo.retract_document_with_purge(*, doc_id, version, reason, reveal_ordinal, evidence=None, scope_id="scope:main", branch_name="main", stage=CommitStage.STAGE1, author_kind=AuthorKind.DETERMINISTIC, author_id="curator", content_removed=True, purge_metadata=None, reveal_char_end=None) -> dict[str, Any]`
+- `repo.register_index_hook(hook: RetrieverIndexHook | Any) -> None`
+- `repo.backfill_index_hook(hook: RetrieverIndexHook | Any, *, rev="refs/heads/main") -> int`
+- `repo.retract_document_with_purge(*, doc_id, version, reason, reveal_ordinal, evidence=None, scope_id="scope:main", branch_name="main", stage=CommitStage.STAGE1, author_kind=AuthorKind.DETERMINISTIC, author_id="curator", content_removed=True, purge_metadata=None, reveal_char_end=None) -> dict[str, Any]` (also returns `"index_purges": int`)
 
 Supporting protocol and helper:
 
@@ -131,6 +133,20 @@ See [ingestion-and-qcce.md](ingestion-and-qcce.md) for usage contracts and examp
 - `build_closure_bundle(repo_or_conn, ir, *, rev="refs/heads/main", max_items=40, include_review_flagged=True) -> EvidenceBundle`.
 - `QcceSynthesisResult(answer, cited_assertion_ids, bundle, used_llm_calls, repaired, schema_valid, prompt_tokens, completion_tokens)`.
 - `QccePipeline(repo_or_conn, ...)`: `.run(question, ..., chat_client=None, allow_repair=True, max_tokens=512, seed_fallback=None) -> QcceSynthesisResult`.
+
+## `kvcs_core.retrieval` — Retriever index hooks and horizon-safe filtering
+
+See [retrieval-hooks.md](retrieval-hooks.md) for the fail-closed filtering contract and end-to-end QCCE fallback example.
+
+- `IndexableRecord(op_id, commit_id, branch_name, op_kind, scope_id, entity_ids, doc_id, version_key, reveal_ordinal, reveal_char_end, effective_from, effective_to, text, quote_sha256)`: frozen searchable record extracted from committed operations.
+- `SeedCandidate(entity_ids, doc_id, version_key, score, op_id=None, commit_id=None, reveal_ordinal=None, reveal_char_end=None, scope_id=None)`: candidate match returned by a `RetrieverIndexHook`.
+- `RetrieverIndexHook`: `@runtime_checkable` protocol defining `on_commit(*, commit, records)`, `on_retract(*, repo_id, doc_id, version, version_key)`, and `search(query, *, top_k=8, scope_id=None)`.
+- `extract_indexable_records(commit, ops_raw) -> tuple[IndexableRecord, ...]`: extracts searchable records from `ADD_NAME`, `ADD_MENTION`, `ADD_ASSERTION`, `SET_ENTITY_STATE`, `REGISTER_DOCUMENT`, and flattened `CORRECT_COMMIT` ops.
+- `InMemoryLexicalRetriever`: zero-dependency TF-IDF lexical implementation of `RetrieverIndexHook` with retraction cleanup.
+- `HorizonFilteredRetriever(hook, repo_or_conn=None)`:
+  - `search_candidates(query, repo_or_view=None, *, rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_id=None, top_k=8, view=None, valid_time_mode="strict") -> tuple[SeedCandidate, ...]`
+  - `search_entities(...) -> tuple[str, ...]`
+  - `as_seed_fallback(repo_or_conn=None, *, top_k=8, max_char_end=None, scope_id=None) -> Callable[[str, ProjectedStateView], Sequence[str]]`
 
 ## `kvcs_core.exporters` — State and compatibility exports
 
