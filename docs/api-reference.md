@@ -110,6 +110,28 @@ Traverses `CITES` (or custom predicate) assertions across `document_version_inde
   - `project_federated(target_uris=None, *, rev_overrides=None, max_reveal_ordinal=None, max_char_end=None, as_of=None) -> dict[str, Any]`
   - `trace_federated_tms(source_uris, *, rev_overrides=None, hard_relations=("depends_on",), policy="tiered", as_of=None) -> dict[str, Any]`
 
+## `kvcs_core.ingest` — Chunking and repository ingestion
+
+See [ingestion-and-qcce.md](ingestion-and-qcce.md) for usage contracts and examples.
+
+- `TextChunk(doc_id, block_id, char_start, char_end, text, quote_sha256, locator)`: frozen character-indexed slice.
+- `chunk_text(doc_id, text, *, block_prefix="blk", chunk_size=800, overlap=80, include_quote=True, preserve_paragraphs=True) -> tuple[TextChunk, ...]`.
+- `span_for_substring(doc_id, block_id, block_text, quote, *, occurrence=0, include_quote=True, locator=None) -> SourceSpan`.
+- `to_source_span(chunk, *, include_quote=True) -> SourceSpan`.
+- `IngestionReport(commit_record, accepted_count, rejected_ops, doc_version_key, mention_ids, chunk_count)`.
+- `IngestionRejectedError(ValueError)`: raised when staged operations remain rejected.
+- `DocumentIngestor(repo)`: `.ingest_document_chunks(doc_id, version, text, *, reveal_ordinal, ...)` builds `REGISTER_DOCUMENT` + `ADD_MENTION` ops, supports single-shot `repair_fn`, and commits atomically.
+
+## `kvcs_core.qcce` — Query-Conditioned Closure Engine
+
+- `QueryMode(StrEnum)`: `AS_OF`, `INTERVAL_SOFT`, `VERSION_DIFF`, `CAUSAL_IMPACT`.
+- `QueryIR(question, seed_entities=(), predicates=(), as_of=None, hops=2, mode=QueryMode.AS_OF, diff_revs=None, max_reveal_ordinal=None, max_char_end=None, scope_id=None)`.
+- `ClosureEvidenceItem` & `EvidenceBundle(items, review_flagged_ids, superseded_ids, state_hash, diff=None)` with `.assertion_ids()` and `.to_prompt_context(include_quotes=False)`.
+- `compile_rule_ir(question, repo_or_view, *, rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, hops=2, mode=QueryMode.AS_OF, diff_revs=None, scope_id=None, seed_fallback=None) -> QueryIR`.
+- `build_closure_bundle(repo_or_conn, ir, *, rev="refs/heads/main", max_items=40, include_review_flagged=True) -> EvidenceBundle`.
+- `QcceSynthesisResult(answer, cited_assertion_ids, bundle, used_llm_calls, repaired, schema_valid, prompt_tokens, completion_tokens)`.
+- `QccePipeline(repo_or_conn, ...)`: `.run(question, ..., chat_client=None, allow_repair=True, max_tokens=512, seed_fallback=None) -> QcceSynthesisResult`.
+
 ## `kvcs_core.exporters` — State and compatibility exports
 
 - `kvcs_core.exporters.state.export_state(repo, *, publication=True, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> dict[str, Any]` (also re-exported at top level as `kvcs_core.export_state`). When `publication=True`, runs `run_doctor` fail-closed and strips verbatim `quote` fields (K-9).
