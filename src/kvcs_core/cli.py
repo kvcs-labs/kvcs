@@ -12,6 +12,7 @@ from typing import Any
 
 from kvcs_core.citations import citation_closure
 from kvcs_core.doctor import run_doctor
+from kvcs_core.explain import explain_visibility
 from kvcs_core.exporters.state import export_state
 from kvcs_core.ids import document_version_key
 from kvcs_core.models import BudgetTier, CommitStage, GraphOp, OpKind
@@ -125,6 +126,21 @@ def register_kvcs_subparser(subparsers: Any) -> argparse.ArgumentParser:
 
     p_doc = kvcs_sub.add_parser("doctor", help="Run 0-LLM structural, TMS, and spoiler audit.")
     p_doc.add_argument("--db", required=True, type=Path)
+
+    p_explain = kvcs_sub.add_parser(
+        "explain",
+        help="Explain why an assertion or document is visible, active, or suppressed.",
+    )
+    p_explain.add_argument("--db", required=True, type=Path)
+    explain_target = p_explain.add_mutually_exclusive_group(required=True)
+    explain_target.add_argument("--assertion-id", default=None, type=str)
+    explain_target.add_argument("--doc-id", default=None, type=str)
+    p_explain.add_argument("--version", default=None, type=str)
+    p_explain.add_argument("--rev", default="refs/heads/main", type=str)
+    p_explain.add_argument("--max-rev", default=None, type=int)
+    p_explain.add_argument("--max-char-end", default=None, type=int)
+    p_explain.add_argument("--as-of", default=None, type=str)
+    p_explain.add_argument("--scope", default=None, type=str)
 
     p_exp = kvcs_sub.add_parser("export", help="Export projected state from KVCS.")
     p_exp.add_argument("--db", required=True, type=Path)
@@ -284,6 +300,18 @@ def handle_kvcs_args(args: argparse.Namespace) -> int:
             rep = run_doctor(repo)
             sys.stdout.write(json.dumps(rep.to_dict(), indent=2, sort_keys=True) + "\n")
             return 0 if rep.ok else 2
+        elif cmd == "explain":
+            out = explain_visibility(
+                repo,
+                assertion_id=args.assertion_id,
+                doc_id=args.doc_id,
+                version=args.version,
+                rev=args.rev,
+                max_reveal_ordinal=args.max_rev,
+                max_char_end=args.max_char_end,
+                as_of=args.as_of,
+                scope_filter=args.scope,
+            ).to_dict()
         elif cmd == "export":
             if args.format == "graphpack":
                 from kvcs_core.exporters.graphpack import export_graphpack_v1

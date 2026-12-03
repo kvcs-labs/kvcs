@@ -8,6 +8,7 @@
 | [typed-ops.md](typed-ops.md)                       | Typed 18-OpKind builders, source spans, and read views        |
 | [ingestion-and-qcce.md](ingestion-and-qcce.md)     | Deterministic chunking, ingestion, and QCCE closure pipeline  |
 | [retrieval-hooks.md](retrieval-hooks.md)           | Pluggable retriever index hooks and fail-closed filtering     |
+| [diagnostics.md](diagnostics.md)                   | Visibility and suppression diagnostics (`explain_visibility`)  |
 | [runtime-and-sdk.md](runtime-and-sdk.md)           | Python compat, CAS concurrency, migrations, and JSON-RPC SDK  |
 | [api-reference.md](api-reference.md)               | Public Python API reference for `kvcs_core`                   |
 

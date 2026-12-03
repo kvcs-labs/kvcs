@@ -70,6 +70,7 @@ Schema migrations upgrade older repositories to `KVCS_SCHEMA_VERSION` (`"0.4.0-l
 | `project_view` | — | `rev`, `max_reveal_ordinal`, `max_reveal_char_end`, `as_of`, `read_only`, `valid_time_mode`, `scope_filter`, `use_checkpoints`, `use_cache` | Serialized `ProjectedStateView` with `state_hash` |
 | `project_local_state` | — | `entity_ids`, `assertion_ids`, `doc_ids`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter` | Serialized `ProjectedState` with `state_hash` |
 | `run_doctor` | — | `check_horizons`, `check_char_cutoffs`, `max_horizons`, `max_char_cutoffs`, `since_commit_id` | Serialized `DoctorReport` |
+| `explain_visibility` | — (`assertion_id` XOR `doc_id`) | `assertion_id`, `doc_id`, `version`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter` | Serialized `VisibilityExplanation` |
 | `qcce_query` | `question` | `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `mode`, `hops`, `diff_revs`, `scope_id`, `max_items`, `include_review_flagged`, `include_quotes` | Zero-LLM `QcceSynthesisResult` (`used_llm_calls = 0`) |
 
 ### Error Codes
