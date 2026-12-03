@@ -1,8 +1,10 @@
 # Kernel documentation
 
-| Document                           | Purpose                                       |
-| ---------------------------------- | --------------------------------------------- |
-| [architecture.md](architecture.md) | Kernel boundaries and the write-path contract |
-| [invariants.md](invariants.md)     | Structural invariants and their tests         |
+| Document                           | Purpose                                                       |
+| ---------------------------------- | ------------------------------------------------------------- |
+| [architecture.md](architecture.md) | Kernel boundaries and the write-path contract                 |
+| [invariants.md](invariants.md)     | Structural invariants and their tests                         |
+| [typed-ops.md](typed-ops.md)       | Typed 18-OpKind builders, source spans, and read views        |
+| [api-reference.md](api-reference.md) | Public Python API reference for `kvcs_core`                 |
 
 Design corpus, ADRs, and prior art live in `kvcs-docs`.

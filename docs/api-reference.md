@@ -1,0 +1,117 @@
+# Public Python API Reference (`kvcs_core`)
+
+Status: **Implemented** · Kernel v0.1.0
+
+Most kernel entry points are re-exported from `kvcs_core`. Module-qualified imports (such as `kvcs_core.ops`, `kvcs_core.views`, and `kvcs_core.exporters.graphpack`) remain available for explicit namespacing.
+
+## `kvcs_core.store` — Repository ledger (`KvcsRepository`)
+
+`KvcsRepository` owns SQLite persistence, staging validation, commit sealing, branches, tags, bridge commits, and document retraction purge hooks.
+
+- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None) -> KvcsRepository`
+- `KvcsRepository.open(db_path, *, profile=None) -> KvcsRepository`
+- `repo.close() -> None` (context manager supported via `with KvcsRepository.open(...) as repo:`)
+- `repo.meta() -> dict[str, str]`
+- `repo.head_commit(branch_name="main") -> CommitRecord`
+- `repo.get_commit(commit_id) -> CommitRecord`
+- `repo.list_commits(*, rev="refs/heads/main", max_reveal_ordinal=None, scope_id=None) -> list[CommitRecord]`
+- `repo.list_refs() -> list[dict[str, str]]`
+- `repo.list_scopes() -> list[dict[str, Any]]`
+- `repo.create_branch(branch_name, *, from_rev="HEAD") -> str`
+- `repo.create_tag(tag_name, *, rev="HEAD") -> str`
+- `repo.stage_ops(ops, *, slot="default", branch_name="main", base_commit_id=None) -> StagingResult`
+- `repo.commit(*, message, reveal_ordinal, reveal_char_end=None, stage=CommitStage.STAGE1, author_kind=AuthorKind.LLM, author_id="worker", primary_scope_id="scope:main", branch_name="main", slot="default", extra_parents=(), chapter_boundary=False, checkpoint_config=None) -> CommitRecord`
+- `repo.register_bridge_commit(*, bridge_id, required_chapters, ops, message) -> None`
+- `repo.list_unlocked_bridge_commits(read_chapters) -> list[dict[str, Any]]`
+- `repo.register_purge_hook(hook: ContentPurgeHook | Callable[..., Any]) -> None`
+- `repo.retract_document_with_purge(*, doc_id, version, reason, reveal_ordinal, evidence=None, scope_id="scope:main", branch_name="main", stage=CommitStage.STAGE1, author_kind=AuthorKind.DETERMINISTIC, author_id="curator", content_removed=True, purge_metadata=None, reveal_char_end=None) -> dict[str, Any]`
+
+Supporting protocol and helper:
+
+- `ContentPurgeHook`: protocol with `purge(*, repo_id, doc_id, version, version_key, metadata) -> bool | Mapping[str, Any]`.
+- `compute_manifest_hash(...) -> str`: canonical SHA-256 over commit lineage and ops.
+
+## `kvcs_core.ops` — Typed operation builders
+
+See [typed-ops.md](typed-ops.md) for the full field contract of `make_source_span` and all 18 builders:
+
+- Span helper: `make_source_span(doc_id, block_id, char_start, char_end, *, quote=None, quote_sha256=None, include_quote=True, locator=None) -> SourceSpan`
+- Document lifecycle: `register_document`, `retract_document`, `supersede_document`
+- Scope management: `open_scope`, `close_scope`, `cite_scope`
+- Entities, names, mentions: `add_entity`, `add_name`, `add_mention`, `bind_mention`, `demote_descriptor`
+- State and assertions: `set_entity_state`, `add_assertion`, `transition_assertion`
+- Identity and splitting: `link_identity`, `split_entity`
+- Cross-scope and corrections: `cherry_pick_op`, `correct_commit`
+
+## `kvcs_core.views` — Immutable typed read views
+
+- `project_view(repo_or_conn, *, rev="refs/heads/main", max_reveal_ordinal=None, max_reveal_char_end=None, as_of=None, read_only=True, valid_time_mode="strict", scope_filter=None, use_checkpoints=True, use_cache=True) -> ProjectedStateView`
+- `ProjectedStateView`: frozen view dataclass constructed via `ProjectedStateView.from_projected_state(state)` with query helpers `document`, `document_versions`, `entity`, `entity_names_for`, `assertion`, `active_assertions`, `mention`, `binding_for`, `scope`, `cluster_of`, and `state_hash()`.
+- Typed item dataclasses: `DocumentVersionView`, `DocumentRetractionView`, `DocumentSupersessionView`, `ScopeView`, `ScopeCitationView`, `EntityView`, `EntityNameView`, `MentionView`, `MentionBindingView`, `EntityStateEntryView`, `AssertionView`, `AssertionTransitionView`, `IdentityLinkView`.
+
+## `kvcs_core.projector` — Deterministic DAG replay, TMS impact, and diff
+
+- `ProjectedState`: raw materialized projection container (`to_canonical_dict()`, `from_checkpoint_dict(...)`, `state_hash()`).
+- `project_state(repo_or_conn, *, rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None, use_checkpoints=True, use_cache=True, read_only=False) -> ProjectedState`
+- `project_state_from_conn(conn, *, profile=None, ...) -> ProjectedState`
+- `project_local_state(repo_or_conn, *, entity_ids=(), assertion_ids=(), doc_ids=(), rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None) -> ProjectedState`
+- `clear_projection_cache() -> None`
+- `compute_tms_impact_set(repo_or_conn, *, premise_kind, premise_id, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None, hard_relations=("depends_on",), policy="tiered") -> dict[str, Any]`
+- `diff_states(state_a, state_b) -> GraphDiff`
+- `resolve_revision(conn, rev) -> str`, `collect_ancestor_chain(conn, tip_commit_id) -> list[sqlite3.Row]`
+
+## `kvcs_core.profile` — Domain profile contracts
+
+- `Profile`: frozen bundle combining `profile_id`, `profile_version`, `ontology: Ontology`, `span_policy: SpanPolicy`, `horizon_policy: HorizonPolicy`, `split_policy: SplitPolicy`, and `authority_policy: AuthorityPolicy`.
+- `Ontology`: closed/open vocabulary for `entity_types`, `scope_kinds`, `mention_kinds`, and optional `predicates`.
+- `Horizon(ordinal, char_end=None)`: disclosure boundary value object.
+- Default implementations: `GENERIC_PROFILE`, `GenericSpanPolicy`, `OrdinalHorizonPolicy`, `GenericSplitPolicy`, `SimpleAuthorityPolicy`.
+- Protocols: `SpanPolicy`, `HorizonPolicy`, `SplitPolicy`, `AuthorityPolicy`.
+- Registry: `register_profile(profile)`, `get_profile(profile_id)`, `registered_profile_ids()`.
+
+## `kvcs_core.doctor` — Zero-LLM invariant audit
+
+- `run_doctor(repo, *, check_horizons=True, check_char_cutoffs=True, max_horizons=0, max_char_cutoffs=64, since_commit_id=None, block_texts=None, spine_texts=None) -> DoctorReport`
+
+Audits DAG acyclicity, manifest hashes, K-2 mention purity, document references, scope lifecycle, projected referential integrity, TMS cycles, checkpoint parity, optional block anchor resolution, and P-SPOILER-09 ordinal/char-cutoff non-interference.
+
+## `kvcs_core.tools` — Budgeted Stage-2 query session
+
+- `build_resume_compact(repo, *, max_reveal_ordinal, max_char_end=None, max_tokens=1000) -> dict[str, Any]`
+- `KvcsToolSession(repo, max_reveal_ordinal, max_char_end=None, tier=BudgetTier.NORMAL)`:
+  - `kvcs_grep(query, *, scope_id=None, limit=25) -> dict[str, Any]`
+  - `kvcs_log(*, entity_id=None, scope_id=None, limit=25) -> dict[str, Any]`
+  - `kvcs_blame(object_id, *, limit=20) -> dict[str, Any]`
+  - `kvcs_diff(a, b, *, mode="scope") -> dict[str, Any]`
+
+## `kvcs_core.citations` — Version-aware citation closure
+
+- `citation_closure(repo_or_conn, *, seed, seed_version=None, direction="incoming", predicate="CITES", max_depth=3, as_of=None, max_reveal_ordinal=None, include_retracted=False, include_retracted_assertions=False) -> dict[str, Any]`
+
+Traverses `CITES` (or custom predicate) assertions across `document_version_index` while respecting disclosure horizons, `as_of` valid time, and non-terminal epistemic statuses (K-15).
+
+## `kvcs_core.decisions` — Structured probability decisions
+
+- `DecisionQuestion(question_id, question_type, instructions, criteria)` (`"noul"` or `"choice"`, `.to_payload()`).
+- `DecisionResult(model, answers, usage, latency_ms=0.0)`.
+- `DecisionClient(*, endpoint, model, api_key=None, api_key_env=None, wire_format="auto", timeout_seconds=60, max_retries=3, bypass_proxy=False)`: `.decide(*, state, questions) -> DecisionResult`.
+- `select_closed_edges(client, *, state, candidates, threshold=0.5, instructions=None, criteria=None) -> list[dict[str, Any]]`.
+
+## `kvcs_core.federation` — Cross-repository URI routing
+
+- `KvcsUri(repo_id, rev, target_kind, target_id)` (`.format() -> str`).
+- `format_kvcs_uri(repo_id, target_kind, target_id, *, rev=None) -> str`
+- `parse_kvcs_uri(uri) -> KvcsUri`
+- `FederatedWorkspace(repos=None)`:
+  - `FederatedWorkspace.from_config(config) -> FederatedWorkspace`
+  - `register_repo(repo_id, repo, *, own=False) -> None`
+  - `close() -> None`
+  - `resolve_uri(uri, *, max_reveal_ordinal=None, max_char_end=None, as_of=None) -> dict[str, Any]`
+  - `project_federated(target_uris=None, *, rev_overrides=None, max_reveal_ordinal=None, max_char_end=None, as_of=None) -> dict[str, Any]`
+  - `trace_federated_tms(source_uris, *, rev_overrides=None, hard_relations=("depends_on",), policy="tiered", as_of=None) -> dict[str, Any]`
+
+## `kvcs_core.exporters` — State and compatibility exports
+
+- `kvcs_core.exporters.state.export_state(repo, *, publication=True, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> dict[str, Any]` (also re-exported at top level as `kvcs_core.export_state`). When `publication=True`, runs `run_doctor` fail-closed and strips verbatim `quote` fields (K-9).
+- `kvcs_core.exporters.graphpack.export_graphpack_v1(repo, *, publication=True, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> dict[str, Any]`: downward-compatible GraphPack v1 adapter.
+- `kvcs_core.exporters.graphpack.scope_to_adr043_qualifier(scope_id, existing=None) -> dict[str, Any]`.
