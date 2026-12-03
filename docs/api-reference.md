@@ -8,8 +8,8 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 
 `KvcsRepository` owns SQLite persistence, staging validation, commit sealing, branches, tags, bridge commits, and document retraction purge hooks.
 
-- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope") -> KvcsRepository`
-- `KvcsRepository.open(db_path, *, profile=None, registry=None, allow_version_upgrade=False) -> KvcsRepository`
+- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope", busy_timeout_ms=5000) -> KvcsRepository`
+- `KvcsRepository.open(db_path, *, profile=None, registry=None, allow_version_upgrade=False, auto_migrate=False, busy_timeout_ms=5000) -> KvcsRepository`
 - `repo.close() -> None` (context manager supported via `with KvcsRepository.open(...) as repo:`)
 - `repo.meta() -> dict[str, str]`
 - `repo.head_commit(branch_name="main") -> CommitRecord`
@@ -20,7 +20,7 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 - `repo.create_branch(branch_name, *, from_rev="HEAD") -> str`
 - `repo.create_tag(tag_name, *, rev="HEAD") -> str`
 - `repo.stage_ops(ops, *, slot="default", branch_name="main", base_commit_id=None) -> StagingResult`
-- `repo.commit(*, message, reveal_ordinal, reveal_char_end=None, stage=CommitStage.STAGE1, author_kind=AuthorKind.LLM, author_id="worker", primary_scope_id="scope:main", branch_name="main", slot="default", extra_parents=(), chapter_boundary=False, checkpoint_config=None) -> CommitRecord`
+- `repo.commit(*, message, reveal_ordinal, reveal_char_end=None, stage=CommitStage.STAGE1, author_kind=AuthorKind.LLM, author_id="worker", primary_scope_id="scope:main", branch_name="main", slot="default", extra_parents=(), chapter_boundary=False, checkpoint_config=None, expected_parent_commit_id=None) -> CommitRecord`
 - `repo.register_conditional_ops(*, entry_id, required_tokens, ops, message) -> None`
 - `repo.list_unlocked_conditional_ops(tokens) -> list[dict[str, Any]]`
 - `repo.register_bridge_commit(*, bridge_id, required_chapters, ops, message) -> None` (legacy alias)
@@ -30,8 +30,9 @@ Most kernel entry points are re-exported from `kvcs_core`. Module-qualified impo
 - `repo.backfill_index_hook(hook: RetrieverIndexHook | Any, *, rev="refs/heads/main") -> int`
 - `repo.retract_document_with_purge(*, doc_id, version, reason, reveal_ordinal, evidence=None, scope_id="scope:main", branch_name="main", stage=CommitStage.STAGE1, author_kind=AuthorKind.DETERMINISTIC, author_id="curator", content_removed=True, purge_metadata=None, reveal_char_end=None) -> dict[str, Any]` (also returns `"index_purges": int`)
 
-Supporting protocol and helper:
+Supporting protocol, exception, and helper:
 
+- `CommitConflictError(RuntimeError)`: raised on CAS mismatch with `branch_name`, `expected_parent_commit_id`, and `actual_head_commit_id`.
 - `ContentPurgeHook`: protocol with `purge(*, repo_id, doc_id, version, version_key, metadata) -> bool | Mapping[str, Any]`.
 - `compute_manifest_hash(...) -> str`: canonical SHA-256 over commit lineage and ops.
 
@@ -158,3 +159,27 @@ See [retrieval-hooks.md](retrieval-hooks.md) for the fail-closed filtering contr
 - `kvcs_core.exporters.state.export_state(repo, *, publication=True, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> dict[str, Any]` (also re-exported at top level as `kvcs_core.export_state`). When `publication=True`, runs `run_doctor` fail-closed and strips verbatim `quote` fields (K-9).
 - `kvcs_core.exporters.graphpack.export_graphpack_v1(repo, *, publication=True, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> dict[str, Any]`: downward-compatible GraphPack v1 adapter.
 - `kvcs_core.exporters.graphpack.scope_to_adr043_qualifier(scope_id, existing=None) -> dict[str, Any]`.
+
+## `kvcs_core.compression` — Checkpoint codec compatibility
+
+See [runtime-and-sdk.md](runtime-and-sdk.md) for Python 3.11+ codec fallback semantics.
+
+- `zstd_available() -> bool`: checks whether `compression.zstd` (Python 3.14+) or optional `zstandard` is importable.
+- `active_checkpoint_codec() -> str`: returns `"zstd"` or `"zlib"`.
+- `compress_checkpoint(data: bytes, *, prefer: str = "zstd") -> bytes`: encodes standard zstd frames or `b"KVCZ\x01" + zlib.compress(data)` fallback envelopes.
+- `decompress_checkpoint(blob: bytes) -> bytes`: decodes both zstd and `KVCZ\x01` frames.
+
+## `kvcs_core.migrations` — Idempotent schema migrations
+
+- `SchemaMigrationError(RuntimeError)`: raised on missing, unknown, or newer schema versions.
+- `MigrationStep` & `MigrationReport`: frozen dataclasses describing registered transitions (`MIGRATIONS`) and dry-run/applied outcomes.
+- `current_schema_version(conn_or_repo) -> str`: reads `repo_meta['schema_version']`.
+- `needs_migration(conn_or_repo) -> bool`: checks whether migration to `KVCS_SCHEMA_VERSION` is needed.
+- `migrate_repository(repo_or_path, *, dry_run: bool = False, busy_timeout_ms: int = 5000) -> MigrationReport`: idempotently upgrades older repositories (e.g., `"0.3.0"` -> `"0.4.0-lifecycle"`) without modifying `commits`, `commit_ops`, or `manifest_hash`.
+
+## `kvcs_core.server` — Thread-safe JSON-RPC 2.0 / HTTP server
+
+See [runtime-and-sdk.md](runtime-and-sdk.md) for the wire contract and error codes.
+
+- `KvcsRpcDispatcher(repo, *, lock=None)`: `RLock`-guarded JSON-RPC 2.0 dispatcher exposing `meta`, `list_refs`, `list_commits`, `stage_ops`, `commit`, `project_view`, `project_local_state`, `run_doctor`, and zero-LLM `qcce_query`.
+- `KvcsHttpServer(ThreadingHTTPServer)` & `create_http_server(repo, host="127.0.0.1", port=0, *, max_request_bytes=16777216) -> KvcsHttpServer`: serves `GET /healthz` and `POST /rpc` with K-10 safe logging.

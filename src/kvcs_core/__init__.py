@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
-from kvcs_core import ingest, ops, qcce, retrieval, views
+from kvcs_core import compression, ingest, migrations, ops, qcce, retrieval, server, views
 from kvcs_core.citations import citation_closure
+from kvcs_core.compression import (
+    active_checkpoint_codec,
+    compress_checkpoint,
+    decompress_checkpoint,
+    zstd_available,
+)
 from kvcs_core.decisions import (
     DecisionClient,
     DecisionQuestion,
@@ -38,6 +44,15 @@ from kvcs_core.llm_transport import (
     LlmChatCallable,
     OpenAiCompatChatClient,
     parse_strict_json_object,
+)
+from kvcs_core.migrations import (
+    MIGRATIONS,
+    MigrationReport,
+    MigrationStep,
+    SchemaMigrationError,
+    current_schema_version,
+    migrate_repository,
+    needs_migration,
 )
 from kvcs_core.models import (
     BUDGET_TIERS,
@@ -111,7 +126,8 @@ from kvcs_core.retrieval import (
     extract_indexable_records,
 )
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
-from kvcs_core.store import ContentPurgeHook, KvcsRepository
+from kvcs_core.server import KvcsHttpServer, KvcsRpcDispatcher, create_http_server
+from kvcs_core.store import CommitConflictError, ContentPurgeHook, KvcsRepository
 from kvcs_core.tools import KvcsToolSession, build_resume_compact
 from kvcs_core.views import (
     AssertionTransitionView,
@@ -136,6 +152,7 @@ __all__ = [
     "DEFAULT_REGISTRY",
     "GENERIC_PROFILE",
     "KVCS_SCHEMA_VERSION",
+    "MIGRATIONS",
     "AssertionTransitionView",
     "AssertionView",
     "AuthorKind",
@@ -146,6 +163,7 @@ __all__ = [
     "ChatResponse",
     "CheckpointConfig",
     "ClosureEvidenceItem",
+    "CommitConflictError",
     "CommitRecord",
     "CommitStage",
     "ContentPurgeHook",
@@ -176,13 +194,17 @@ __all__ = [
     "IngestionReport",
     "JustificationRef",
     "JustificationRelation",
+    "KvcsHttpServer",
     "KvcsRepository",
+    "KvcsRpcDispatcher",
     "KvcsToolSession",
     "KvcsUri",
     "LlmChatCallable",
     "MentionBindingView",
     "MentionKind",
     "MentionView",
+    "MigrationReport",
+    "MigrationStep",
     "Ontology",
     "OpKind",
     "OpenAiCompatChatClient",
@@ -198,6 +220,7 @@ __all__ = [
     "QueryIR",
     "QueryMode",
     "RetrieverIndexHook",
+    "SchemaMigrationError",
     "ScopeCitationView",
     "ScopeKind",
     "ScopeStatus",
@@ -210,6 +233,7 @@ __all__ = [
     "StagingResult",
     "TextChunk",
     "ToolResponseMeta",
+    "active_checkpoint_codec",
     "build_closure_bundle",
     "build_resume_compact",
     "canonical_json",
@@ -217,7 +241,12 @@ __all__ = [
     "citation_closure",
     "clear_projection_cache",
     "compile_rule_ir",
+    "compress_checkpoint",
+    "compression",
     "compute_tms_impact_set",
+    "create_http_server",
+    "current_schema_version",
+    "decompress_checkpoint",
     "diff_states",
     "document_version_key",
     "export_state",
@@ -227,6 +256,9 @@ __all__ = [
     "ingest",
     "make_mention_id",
     "make_source_span",
+    "migrate_repository",
+    "migrations",
+    "needs_migration",
     "new_ulid",
     "ops",
     "parse_kvcs_uri",
@@ -240,9 +272,11 @@ __all__ = [
     "retrieval",
     "run_doctor",
     "select_closed_edges",
+    "server",
     "sha256_hex",
     "span_for_substring",
     "to_source_span",
     "validate_profile_compatibility",
     "views",
+    "zstd_available",
 ]

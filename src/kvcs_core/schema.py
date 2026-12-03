@@ -163,14 +163,39 @@ CREATE INDEX IF NOT EXISTS idx_stage2_audit_rev ON stage2_audit(reveal_ordinal);
 """
 
 
-def open_kvcs_db(db_path: Path | str) -> sqlite3.Connection:
-    """Open a KVCS SQLite database with foreign keys and WAL enabled."""
+def open_kvcs_db(
+    db_path: Path | str,
+    *,
+    busy_timeout_ms: int = 5000,
+    check_same_thread: bool = False,
+) -> sqlite3.Connection:
+    """Open a KVCS SQLite database with foreign keys, WAL, and busy_timeout enabled.
+
+    Args:
+        db_path: Filesystem path to the SQLite database or ``":memory:"``.
+        busy_timeout_ms: SQLite ``PRAGMA busy_timeout`` in milliseconds (must be ``>= 0``).
+        check_same_thread: Passed directly to :func:`sqlite3.connect` (defaults to
+            ``False`` so repository connections guarded by locks can serve worker threads).
+
+    Returns:
+        Configured :class:`sqlite3.Connection` with ``sqlite3.Row`` row factory.
+
+    Raises:
+        ValueError: If *busy_timeout_ms* is not a non-negative integer.
+    """
+    if (
+        isinstance(busy_timeout_ms, bool)
+        or not isinstance(busy_timeout_ms, int)
+        or busy_timeout_ms < 0
+    ):
+        raise ValueError(f"busy_timeout_ms must be a non-negative integer, got {busy_timeout_ms!r}")
     resolved = str(db_path)
     if resolved != ":memory:":
         Path(resolved).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(resolved)
+    conn = sqlite3.connect(resolved, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};")
     if resolved != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL;")
     return conn

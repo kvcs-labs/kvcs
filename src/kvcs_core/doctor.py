@@ -359,7 +359,7 @@ def _verify_document_references(
     for row in rows:
         try:
             doc_ids.add(str(json.loads(str(row["payload_json"]))["doc_id"]))
-        except KeyError, json.JSONDecodeError:
+        except (KeyError, json.JSONDecodeError):
             continue
     if not doc_ids:
         return
