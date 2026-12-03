@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
-from kvcs_core import ops, views
+from kvcs_core import ingest, ops, qcce, views
 from kvcs_core.citations import citation_closure
 from kvcs_core.decisions import (
     DecisionClient,
@@ -23,6 +23,15 @@ from kvcs_core.ids import (
     make_mention_id,
     new_ulid,
     sha256_hex,
+)
+from kvcs_core.ingest import (
+    DocumentIngestor,
+    IngestionRejectedError,
+    IngestionReport,
+    TextChunk,
+    chunk_text,
+    span_for_substring,
+    to_source_span,
 )
 from kvcs_core.llm_transport import (
     ChatResponse,
@@ -79,6 +88,16 @@ from kvcs_core.projector import (
     project_local_state,
     project_state,
 )
+from kvcs_core.qcce import (
+    ClosureEvidenceItem,
+    EvidenceBundle,
+    QccePipeline,
+    QcceSynthesisResult,
+    QueryIR,
+    QueryMode,
+    build_closure_bundle,
+    compile_rule_ir,
+)
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
 from kvcs_core.store import ContentPurgeHook, KvcsRepository
 from kvcs_core.tools import KvcsToolSession, build_resume_compact
@@ -113,6 +132,7 @@ __all__ = [
     "BudgetTier",
     "ChatResponse",
     "CheckpointConfig",
+    "ClosureEvidenceItem",
     "CommitRecord",
     "CommitStage",
     "ContentPurgeHook",
@@ -120,12 +140,14 @@ __all__ = [
     "DecisionQuestion",
     "DecisionResult",
     "DoctorReport",
+    "DocumentIngestor",
     "DocumentRetractionView",
     "DocumentSupersessionView",
     "DocumentVersionView",
     "EntityNameView",
     "EntityStateEntryView",
     "EntityView",
+    "EvidenceBundle",
     "FederatedWorkspace",
     "GenericSpanPolicy",
     "GenericSplitPolicy",
@@ -134,6 +156,8 @@ __all__ = [
     "Horizon",
     "HorizonPolicy",
     "IdentityLinkView",
+    "IngestionRejectedError",
+    "IngestionReport",
     "JustificationRef",
     "JustificationRelation",
     "KvcsRepository",
@@ -151,6 +175,10 @@ __all__ = [
     "Profile",
     "ProjectedState",
     "ProjectedStateView",
+    "QccePipeline",
+    "QcceSynthesisResult",
+    "QueryIR",
+    "QueryMode",
     "ScopeCitationView",
     "ScopeKind",
     "ScopeStatus",
@@ -160,17 +188,22 @@ __all__ = [
     "SpanPolicy",
     "SplitPolicy",
     "StagingResult",
+    "TextChunk",
     "ToolResponseMeta",
+    "build_closure_bundle",
     "build_resume_compact",
     "canonical_json",
+    "chunk_text",
     "citation_closure",
     "clear_projection_cache",
+    "compile_rule_ir",
     "compute_tms_impact_set",
     "diff_states",
     "document_version_key",
     "export_state",
     "format_kvcs_uri",
     "get_profile",
+    "ingest",
     "make_mention_id",
     "make_source_span",
     "new_ulid",
@@ -180,10 +213,13 @@ __all__ = [
     "project_local_state",
     "project_state",
     "project_view",
+    "qcce",
     "register_profile",
     "registered_profile_ids",
     "run_doctor",
     "select_closed_edges",
     "sha256_hex",
+    "span_for_substring",
+    "to_source_span",
     "views",
 ]
