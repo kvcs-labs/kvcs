@@ -6,12 +6,17 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from compression import zstd
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from kvcs_core.compression import compress_checkpoint
 from kvcs_core.ids import canonical_json, document_version_key, new_ulid, sha256_hex
+from kvcs_core.migrations import (
+    SchemaMigrationError,
+    migrate_repository,
+    needs_migration,
+)
 from kvcs_core.models import (
     AuthorKind,
     CheckpointConfig,
@@ -118,6 +123,34 @@ def compute_manifest_hash(
     return sha256_hex(canonical_json(manifest))
 
 
+class CommitConflictError(RuntimeError):
+    """Raised when a CAS commit detects that the target branch head moved concurrently."""
+
+    def __init__(
+        self,
+        branch_name: str,
+        expected_parent_commit_id: str | None,
+        actual_head_commit_id: str | None,
+        message: str | None = None,
+    ) -> None:
+        """Initialize a commit conflict exception with branch and revision details.
+
+        Args:
+            branch_name: Target branch name for the attempted commit.
+            expected_parent_commit_id: Expected parent commit ID supplied by caller.
+            actual_head_commit_id: Current head commit ID recorded on the branch.
+            message: Optional human-readable error message override.
+        """
+        self.branch_name = branch_name
+        self.expected_parent_commit_id = expected_parent_commit_id
+        self.actual_head_commit_id = actual_head_commit_id
+        detail = message or (
+            f"Commit conflict on branch {branch_name!r}: expected parent "
+            f"{expected_parent_commit_id!r}, actual head {actual_head_commit_id!r}"
+        )
+        super().__init__(detail)
+
+
 @runtime_checkable
 class ContentPurgeHook(Protocol):
     """Callback invoked when a document retraction removes external content."""
@@ -180,8 +213,10 @@ class KvcsRepository:
         profile: Profile | None = None,
         registry: ProfileRegistry | None = None,
         allow_version_upgrade: bool = False,
+        auto_migrate: bool = False,
+        busy_timeout_ms: int = 5000,
     ) -> KvcsRepository:
-        """Open an existing KVCS SQLite database with fail-closed profile checks.
+        """Open an existing KVCS SQLite database with fail-closed profile and schema checks.
 
         Args:
             db_path: Path to the SQLite database file.
@@ -193,18 +228,31 @@ class KvcsRepository:
             allow_version_upgrade: When ``True``, allow reopening a repository whose
                 ``profile_id`` matches with a different ``profile_version``, updating
                 ``repo_meta['profile_version']`` safely.
+            auto_migrate: When ``True``, automatically run pending idempotent schema
+                migrations up to :data:`KVCS_SCHEMA_VERSION`.
+            busy_timeout_ms: SQLite ``PRAGMA busy_timeout`` in milliseconds.
 
         Returns:
             An open :class:`KvcsRepository`.
 
         Raises:
+            SchemaMigrationError: If the repository schema version is unsupported or
+                requires migration while ``auto_migrate=False``.
             ProfileMismatchError: If the stored ``profile_id`` or ``profile_version``
                 is incompatible with the resolved or supplied profile.
             ValueError: If the stored ``profile_id`` is not registered in the registry.
         """
         active_registry = registry or DEFAULT_REGISTRY
-        conn = open_kvcs_db(db_path)
+        conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
         try:
+            if auto_migrate:
+                migrate_repository(conn, dry_run=False)
+            elif needs_migration(conn):
+                raise SchemaMigrationError(
+                    "Repository schema requires migration; pass auto_migrate=True or "
+                    "invoke migrate_repository() first."
+                )
+
             meta_rows = conn.execute(
                 "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
             ).fetchall()
@@ -253,6 +301,7 @@ class KvcsRepository:
         registry: ProfileRegistry | None = None,
         register_in_registry: bool = False,
         default_scope_label: str = "Main Scope",
+        busy_timeout_ms: int = 5000,
     ) -> KvcsRepository:
         """Create and initialize a fresh KVCS SQLite repository with root commit ``c0``.
 
@@ -267,6 +316,7 @@ class KvcsRepository:
                 :data:`DEFAULT_REGISTRY` if *registry* is omitted) without polluting other
                 registries.
             default_scope_label: Display label for the root ``scope:main`` scope.
+            busy_timeout_ms: SQLite ``PRAGMA busy_timeout`` in milliseconds.
 
         Returns:
             A newly initialized :class:`KvcsRepository`.
@@ -277,7 +327,7 @@ class KvcsRepository:
         profile = profile or GENERIC_PROFILE
         if register_in_registry:
             active_registry.register(profile)
-        conn = open_kvcs_db(db_path)
+        conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
         conn.executescript(SCHEMA_SQL)
         repo = cls(conn, db_path, profile=profile, registry=active_registry)
         existing = conn.execute("SELECT key FROM repo_meta WHERE key = 'repo_id'").fetchone()
@@ -932,57 +982,114 @@ class KvcsRepository:
         extra_parents: Sequence[str] = (),
         chapter_boundary: bool = False,
         checkpoint_config: CheckpointConfig | None = None,
+        expected_parent_commit_id: str | None = None,
     ) -> CommitRecord:
-        """Seal validated ``staging_index`` ops into an immutable KVCS commit."""
-        stage_row = self.conn.execute(
-            "SELECT * FROM staging_index WHERE stage_slot = ?", (slot,)
-        ).fetchone()
-        if stage_row is None:
-            raise ValueError(f"Nothing staged in slot {slot!r}; call stage_ops() first")
-        if str(stage_row["validation_status"]) != "valid":
-            raise ValueError(
-                f"Cannot commit rejected staging slot {slot!r}: {stage_row['rejection_json']}"
-            )
+        """Seal validated ``staging_index`` ops into an immutable KVCS commit.
 
-        base_commit_id = str(stage_row["base_commit_id"])
-        parent_ids = [base_commit_id, *extra_parents]
-        for pid in parent_ids:
-            p_row = self.conn.execute(
-                "SELECT reveal_ordinal, reveal_char_end FROM commits WHERE commit_id = ?",
-                (pid,),
-            ).fetchone()
-            if p_row is None:
-                raise ValueError(f"Unknown parent commit: {pid}")
-            parent_char_end = (
-                int(p_row["reveal_char_end"]) if p_row["reveal_char_end"] is not None else None
-            )
-            self.profile.horizon_policy.validate_commit(
-                ordinal=reveal_ordinal,
-                char_end=reveal_char_end,
-                parent_ordinal=int(p_row["reveal_ordinal"]),
-                parent_char_end=parent_char_end,
-            )
+        Args:
+            message: Commit message recorded in ``commits.message``.
+            reveal_ordinal: Monotonic disclosure ordinal for the commit.
+            reveal_char_end: Optional monotonic character offset ceiling.
+            stage: Pipeline stage that authored the commit.
+            author_kind: Provenance category of commit authorship.
+            author_id: Author identifier string.
+            primary_scope_id: Primary narrative/knowledge scope identifier.
+            branch_name: Target branch name under ``refs/heads/``.
+            slot: Staging slot name inside ``staging_index``.
+            extra_parents: Additional parent commit IDs for merge commits.
+            chapter_boundary: Whether to emit a checkpoint on boundary commit.
+            checkpoint_config: Optional checkpointing configuration override.
+            expected_parent_commit_id: Optional compare-and-swap guard. When supplied,
+                an atomic ``BEGIN IMMEDIATE`` check verifies that ``refs/heads/<branch_name>``
+                and the staged ``base_commit_id`` match this commit ID before mutating
+                ``commits`` or ``refs``.
 
-        ops_raw: list[dict[str, Any]] = json.loads(str(stage_row["proposed_ops_json"]))
-        meta = self.meta()
-        repo_id = meta["repo_id"]
+        Returns:
+            The sealed :class:`CommitRecord`.
+
+        Raises:
+            CommitConflictError: If ``expected_parent_commit_id`` is supplied and does
+                not match the current branch head or staged base commit.
+            ValueError: If the staging slot is empty/rejected or parent validation fails.
+        """
+        cfg = checkpoint_config or CheckpointConfig()
         commit_id = new_ulid()
         now = _utc_now_iso()
         stage_str = str(stage)
         author_str = str(author_kind)
-        manifest_hash = compute_manifest_hash(
-            repo_id=repo_id,
-            branch_name=branch_name,
-            primary_scope_id=primary_scope_id,
-            reveal_ordinal=reveal_ordinal,
-            reveal_char_end=reveal_char_end,
-            stage=stage_str,
-            parent_ids=parent_ids,
-            ops=ops_raw,
-        )
-        cfg = checkpoint_config or CheckpointConfig()
 
-        with self.conn:
+        started_tx = False
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            stage_row = self.conn.execute(
+                "SELECT * FROM staging_index WHERE stage_slot = ?", (slot,)
+            ).fetchone()
+            if stage_row is None:
+                raise ValueError(f"Nothing staged in slot {slot!r}; call stage_ops() first")
+            if str(stage_row["validation_status"]) != "valid":
+                raise ValueError(
+                    f"Cannot commit rejected staging slot {slot!r}: {stage_row['rejection_json']}"
+                )
+
+            base_commit_id = str(stage_row["base_commit_id"])
+            if expected_parent_commit_id is not None:
+                ref_row = self.conn.execute(
+                    "SELECT commit_id FROM refs WHERE ref_name = ?",
+                    (f"refs/heads/{branch_name}",),
+                ).fetchone()
+                actual_head = str(ref_row["commit_id"]) if ref_row is not None else None
+                if actual_head != expected_parent_commit_id:
+                    raise CommitConflictError(
+                        branch_name,
+                        expected_parent_commit_id,
+                        actual_head,
+                    )
+                if base_commit_id != expected_parent_commit_id:
+                    raise CommitConflictError(
+                        branch_name,
+                        expected_parent_commit_id,
+                        actual_head,
+                        message=(
+                            f"Commit conflict on branch {branch_name!r}: staged base "
+                            f"{base_commit_id!r} does not match expected parent "
+                            f"{expected_parent_commit_id!r}"
+                        ),
+                    )
+
+            parent_ids = [base_commit_id, *extra_parents]
+            for pid in parent_ids:
+                p_row = self.conn.execute(
+                    "SELECT reveal_ordinal, reveal_char_end FROM commits WHERE commit_id = ?",
+                    (pid,),
+                ).fetchone()
+                if p_row is None:
+                    raise ValueError(f"Unknown parent commit: {pid}")
+                parent_char_end = (
+                    int(p_row["reveal_char_end"]) if p_row["reveal_char_end"] is not None else None
+                )
+                self.profile.horizon_policy.validate_commit(
+                    ordinal=reveal_ordinal,
+                    char_end=reveal_char_end,
+                    parent_ordinal=int(p_row["reveal_ordinal"]),
+                    parent_char_end=parent_char_end,
+                )
+
+            ops_raw: list[dict[str, Any]] = json.loads(str(stage_row["proposed_ops_json"]))
+            meta = self.meta()
+            repo_id = meta["repo_id"]
+            manifest_hash = compute_manifest_hash(
+                repo_id=repo_id,
+                branch_name=branch_name,
+                primary_scope_id=primary_scope_id,
+                reveal_ordinal=reveal_ordinal,
+                reveal_char_end=reveal_char_end,
+                stage=stage_str,
+                parent_ids=parent_ids,
+                ops=ops_raw,
+            )
+
             self.conn.execute(
                 """
                 INSERT INTO commits(
@@ -1181,6 +1288,12 @@ class KvcsRepository:
                 (commit_id,),
             )
             self.conn.execute("DELETE FROM staging_index WHERE stage_slot = ?", (slot,))
+            if started_tx:
+                self.conn.commit()
+        except Exception:
+            if started_tx:
+                self.conn.rollback()
+            raise
 
         # Compute depth and write derived OSTRICH/COBRA checkpoint outside staging tx.
         chain = collect_ancestor_chain(self.conn, commit_id)
@@ -1194,7 +1307,10 @@ class KvcsRepository:
                 rev=commit_id,
                 use_checkpoints=True,
             )
-            blob = zstd.compress(canonical_json(state.to_canonical_dict()).encode("utf-8"))
+            blob = compress_checkpoint(
+                canonical_json(state.to_canonical_dict()).encode("utf-8"),
+                prefer=cfg.compression,
+            )
             with self.conn:
                 self.conn.execute(
                     """

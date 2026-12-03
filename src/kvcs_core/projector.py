@@ -8,12 +8,12 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from compression import zstd
 from dataclasses import dataclass, field
 from datetime import date
 from types import MappingProxyType
 from typing import Any
 
+from kvcs_core.compression import decompress_checkpoint
 from kvcs_core.ids import canonical_json, document_version_key, sha256_hex
 from kvcs_core.models import GraphDiff, OpKind
 from kvcs_core.profile import (
@@ -933,7 +933,7 @@ def project_state_from_conn(
                 (ck_cid,),
             ).fetchone()
             if ck_row is not None and str(ck_row["schema_version"]) == KVCS_SCHEMA_VERSION:
-                raw_bytes = zstd.decompress(bytes(ck_row["state_blob_zstd"]))
+                raw_bytes = decompress_checkpoint(bytes(ck_row["state_blob_zstd"]))
                 ckpt_dict = json.loads(raw_bytes.decode("utf-8"))
                 # A merge may interleave an ancestor's past with a sibling's commits.
                 if ckpt_dict.get("applied_commit_ids") != expected_commit_ids[: idx + 1]:

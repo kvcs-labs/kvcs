@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-from compression import zstd
 from pathlib import Path
 
 from kvcs_core import (
@@ -18,6 +17,7 @@ from kvcs_core import (
     run_doctor,
     sha256_hex,
 )
+from kvcs_core.compression import compress_checkpoint
 
 
 def _ev(doc_id: str, start: int, end: int) -> dict[str, object]:
@@ -101,7 +101,7 @@ def test_doctor_verifies_char_cutoffs_and_toggle(tmp_path: Path) -> None:
         # Verify checkpoint tampering triggers error and char check stays resilient.
         full = project_state(repo, use_checkpoints=False).to_canonical_dict()
         full["entities"]["ent_future"] = {"entity_id": "ent_future"}
-        tampered_blob = zstd.compress(canonical_json(full).encode("utf-8"))
+        tampered_blob = compress_checkpoint(canonical_json(full).encode("utf-8"))
         with repo.conn:
             repo.conn.execute(
                 "UPDATE materialized_checkpoints "

@@ -3,7 +3,7 @@ name = "kvcs"
 version = "0.1.0"
 description = "Domain-agnostic Knowledge Version Control System (KVCS) kernel"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = []
 
@@ -22,7 +22,7 @@ packages = ["src/kvcs_core"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py314"
+target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
