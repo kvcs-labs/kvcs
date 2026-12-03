@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from kvcs_core.doctor import run_doctor
+from kvcs_core.explain import explain_visibility
 from kvcs_core.ids import new_ulid
 from kvcs_core.migrations import SchemaMigrationError
 from kvcs_core.models import AuthorKind, CheckpointConfig, CommitStage
@@ -129,6 +130,7 @@ class KvcsRpcDispatcher:
             "project_view": self._rpc_project_view,
             "project_local_state": self._rpc_project_local_state,
             "run_doctor": self._rpc_run_doctor,
+            "explain_visibility": self._rpc_explain_visibility,
             "qcce_query": self._rpc_qcce_query,
         }
 
@@ -357,6 +359,36 @@ class KvcsRpcDispatcher:
             since_commit_id=params.get("since_commit_id"),
         )
         return report.to_dict()
+
+    def _rpc_explain_visibility(self, params: dict[str, Any]) -> dict[str, Any]:
+        _validate_keys(
+            params,
+            allowed=frozenset(
+                {
+                    "assertion_id",
+                    "doc_id",
+                    "version",
+                    "rev",
+                    "max_reveal_ordinal",
+                    "max_char_end",
+                    "as_of",
+                    "scope_filter",
+                }
+            ),
+        )
+        rev_raw = params.get("rev")
+        explanation = explain_visibility(
+            self._repo,
+            assertion_id=params.get("assertion_id"),
+            doc_id=params.get("doc_id"),
+            version=params.get("version"),
+            rev="refs/heads/main" if rev_raw is None else rev_raw,
+            max_reveal_ordinal=params.get("max_reveal_ordinal"),
+            max_char_end=params.get("max_char_end"),
+            as_of=params.get("as_of"),
+            scope_filter=params.get("scope_filter"),
+        )
+        return explanation.to_dict()
 
     def _rpc_qcce_query(self, params: dict[str, Any]) -> dict[str, Any]:
         _validate_keys(

@@ -83,6 +83,15 @@ See [profiles.md](profiles.md) for the full policy guide, multi-tenant registry 
 
 Audits DAG acyclicity, manifest hashes, K-2 mention purity, document references, scope lifecycle, projected referential integrity, TMS cycles, checkpoint parity, optional block anchor resolution, and P-SPOILER-09 ordinal/char-cutoff non-interference.
 
+## `kvcs_core.explain` — Visibility and suppression diagnostics
+
+See [diagnostics.md](diagnostics.md) for the full `VisibilityReasonCode` reference, CLI flags, and JSON-RPC examples.
+
+- `VisibilityReasonCode(StrEnum)`: `VISIBLE`, `NOT_FOUND_IN_LINEAGE`, `POST_HORIZON_ORDINAL`, `POST_HORIZON_CHAR_END`, `OUTSIDE_SCOPE`, `VALID_TIME_MISMATCH`, `SUPERSEDED_OP`, `TERMINAL_EPISTEMIC_STATUS`, `TMS_INVALIDATED`, `TMS_NEEDS_REVIEW`, `DOCUMENT_RETRACTED`, `DOCUMENT_SUPERSEDED`, `LOWER_AUTHORITY_RANK`.
+- `VisibilityReason(code, detail, blocking, commit_id=None, op_id=None, reveal_ordinal=None, reveal_char_end=None)`: frozen K-10 safe reason record with `.to_dict()`.
+- `VisibilityExplanation(target_kind, target_id, rev, resolved_commit_id, visible, active, selected, reasons, effective_from=None, effective_to=None, epistemic_status=None, selected_version_key=None, tms_tier=None, tms_causes=(), needs_review=False)`: frozen explanation dataclass with `.to_dict()`.
+- `explain_visibility(repo_or_conn, *, assertion_id=None, doc_id=None, version=None, rev="refs/heads/main", max_reveal_ordinal=None, max_char_end=None, as_of=None, scope_filter=None) -> VisibilityExplanation`.
+
 ## `kvcs_core.tools` — Budgeted Stage-2 query session
 
 - `build_resume_compact(repo, *, max_reveal_ordinal, max_char_end=None, max_tokens=1000) -> dict[str, Any]`
@@ -181,5 +190,5 @@ See [runtime-and-sdk.md](runtime-and-sdk.md) for Python 3.11+ codec fallback sem
 
 See [runtime-and-sdk.md](runtime-and-sdk.md) for the wire contract and error codes.
 
-- `KvcsRpcDispatcher(repo, *, lock=None)`: `RLock`-guarded JSON-RPC 2.0 dispatcher exposing `meta`, `list_refs`, `list_commits`, `stage_ops`, `commit`, `project_view`, `project_local_state`, `run_doctor`, and zero-LLM `qcce_query`.
+- `KvcsRpcDispatcher(repo, *, lock=None)`: `RLock`-guarded JSON-RPC 2.0 dispatcher exposing `meta`, `list_refs`, `list_commits`, `stage_ops`, `commit`, `project_view`, `project_local_state`, `run_doctor`, `explain_visibility`, and zero-LLM `qcce_query`.
 - `KvcsHttpServer(ThreadingHTTPServer)` & `create_http_server(repo, host="127.0.0.1", port=0, *, max_request_bytes=16777216) -> KvcsHttpServer`: serves `GET /healthz` and `POST /rpc` with K-10 safe logging.

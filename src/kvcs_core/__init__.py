@@ -1,7 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
-from kvcs_core import compression, ingest, migrations, ops, qcce, retrieval, server, views
+from kvcs_core import (
+    compression,
+    explain,
+    ingest,
+    migrations,
+    ops,
+    qcce,
+    retrieval,
+    server,
+    views,
+)
 from kvcs_core.citations import citation_closure
 from kvcs_core.compression import (
     active_checkpoint_codec,
@@ -16,6 +26,12 @@ from kvcs_core.decisions import (
     select_closed_edges,
 )
 from kvcs_core.doctor import run_doctor
+from kvcs_core.explain import (
+    VisibilityExplanation,
+    VisibilityReason,
+    VisibilityReasonCode,
+    explain_visibility,
+)
 from kvcs_core.exporters.state import export_state
 from kvcs_core.federation import (
     FederatedWorkspace,
@@ -233,6 +249,9 @@ __all__ = [
     "StagingResult",
     "TextChunk",
     "ToolResponseMeta",
+    "VisibilityExplanation",
+    "VisibilityReason",
+    "VisibilityReasonCode",
     "active_checkpoint_codec",
     "build_closure_bundle",
     "build_resume_compact",
@@ -249,6 +268,8 @@ __all__ = [
     "decompress_checkpoint",
     "diff_states",
     "document_version_key",
+    "explain",
+    "explain_visibility",
     "export_state",
     "extract_indexable_records",
     "format_kvcs_uri",
