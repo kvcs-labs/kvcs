@@ -19,6 +19,7 @@ from kvcs_core.profile import (
     DEFAULT_REGISTRY,
     GENERIC_PROFILE,
     Horizon,
+    OrdinalHorizonPolicy,
     Profile,
     ProfileRegistry,
     validate_profile_compatibility,
@@ -868,6 +869,7 @@ def project_state_from_conn(
     # Load nearest valid OSTRICH/COBRA checkpoint when safe (no char clip or scope filter).
     if (
         use_checkpoints
+        and isinstance(profile.horizon_policy, OrdinalHorizonPolicy)
         and max_char_end is None
         and scope_filter is None
         and not superseded_ops
