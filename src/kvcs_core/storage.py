@@ -1400,16 +1400,39 @@ def _sqlite_backend_factory(
     return SqliteLedgerBackend(conn, db_path=target, owns_connection=True)
 
 
+def _postgres_backend_factory(uri: str, **kwargs: Any) -> LedgerBackend:
+    from kvcs_core.backends.postgres import PostgresLedgerBackend
+
+    return PostgresLedgerBackend.connect(uri, **kwargs)
+
+
+def _mysql_backend_factory(uri: str, **kwargs: Any) -> LedgerBackend:
+    from kvcs_core.backends.mysql import MySqlLedgerBackend
+
+    return MySqlLedgerBackend.connect(uri, **kwargs)
+
+
+def _mongo_backend_factory(uri: str, **kwargs: Any) -> LedgerBackend:
+    from kvcs_core.backends.mongo import MongoLedgerBackend
+
+    return MongoLedgerBackend.connect(uri, **kwargs)
+
+
 class BackendRegistry:
     """Thread-safe registry mapping URI schemes to :class:`LedgerBackend` factories."""
 
     def __init__(self, *, register_defaults: bool = True) -> None:
-        """Initialize a backend registry, optionally seeding ``memory`` and ``sqlite``."""
+        """Initialize a backend registry, optionally seeding built-in URI schemes."""
         self._lock = threading.RLock()
         self._factories: dict[str, Callable[..., LedgerBackend]] = {}
         if register_defaults:
             self._factories["memory"] = _memory_backend_factory
             self._factories["sqlite"] = _sqlite_backend_factory
+            self._factories["postgres"] = _postgres_backend_factory
+            self._factories["postgresql"] = _postgres_backend_factory
+            self._factories["mysql"] = _mysql_backend_factory
+            self._factories["mongodb"] = _mongo_backend_factory
+            self._factories["mongodb+srv"] = _mongo_backend_factory
 
     def register(
         self,

@@ -6,6 +6,9 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from kvcs_core.backends.mongo import MongoLedgerBackend
+from kvcs_core.backends.mysql import MySqlLedgerBackend
+from kvcs_core.backends.postgres import PostgresLedgerBackend
 from kvcs_core.backends.sqlite import SqliteLedgerBackend
 
 
@@ -32,6 +35,9 @@ def require_optional_dependency(package: str, extra: str) -> Any:
 
 
 __all__ = [
+    "MongoLedgerBackend",
+    "MySqlLedgerBackend",
+    "PostgresLedgerBackend",
     "SqliteLedgerBackend",
     "require_optional_dependency",
 ]
