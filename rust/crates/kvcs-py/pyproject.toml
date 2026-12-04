@@ -4,11 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "kvcs-native"
-description = "Optional CPython extension for KVCS snapshot replay"
+version = "0.0.4"
+description = "Optional CPython extension for KVCS validation and projection"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dynamic = ["version"]
 
 [tool.maturin]
 bindings = "pyo3"
