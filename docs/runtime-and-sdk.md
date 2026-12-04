@@ -8,6 +8,10 @@ This guide covers the kernel runtime contracts that support multi-version Python
 
 The kernel supports **Python 3.11+** with zero required third-party runtime dependencies (`dependencies = []`).
 
+The [experimental replay bindings](../rust/README.md) are optional and do not
+change the repository, CLI, or RPC projector. Use `kvcs-native` for native
+replay or `@kvcs/sdk/local` with the matching WASM release for JavaScript hosts.
+
 Materialized state checkpoints stored in `materialized_checkpoints.state_blob_zstd` are encoded and decoded through `kvcs_core.compression`:
 
 - `zstd_available() -> bool`: Returns `True` when either Python 3.14+ stdlib `compression.zstd` or the optional `zstandard` package is importable.
@@ -60,31 +64,31 @@ Schema migrations upgrade older repositories to `KVCS_SCHEMA_VERSION` (`"0.4.0-l
 
 ### Registered JSON-RPC Methods
 
-| Method | Required Params | Optional Params | Result |
-| --- | --- | --- | --- |
-| `meta` | — | — | `repo_meta` dictionary |
-| `list_refs` | — | — | Array of `{ref_name, ref_kind, commit_id}` |
-| `create_branch` | `branch_name` | `from_rev` (default `HEAD`) | `{branch_name, ref_name, commit_id}` |
-| `list_commits` | — | `rev`, `max_reveal_ordinal`, `scope_id` | Array of serialized `CommitRecord` objects |
-| `stage_ops` | `ops` | `slot`, `branch_name`, `base_commit_id` | Serialized `StagingResult` |
-| `commit` | `message`, `reveal_ordinal` | `reveal_char_end`, `stage`, `author_kind`, `author_id`, `primary_scope_id`, `branch_name`, `slot`, `extra_parents`, `chapter_boundary`, `checkpoint_config`, `expected_parent_commit_id` | Serialized `CommitRecord` |
-| `project_view` | — | `rev`, `max_reveal_ordinal`, `max_reveal_char_end`, `as_of`, `read_only`, `valid_time_mode`, `scope_filter`, `use_checkpoints`, `use_cache` | Serialized `ProjectedStateView` with `state_hash` |
-| `project_local_state` | — | `entity_ids`, `assertion_ids`, `doc_ids`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter` | Serialized `ProjectedState` with `state_hash` |
-| `run_doctor` | — | `check_horizons`, `check_char_cutoffs`, `max_horizons`, `max_char_cutoffs`, `since_commit_id` | Serialized `DoctorReport` |
-| `explain_visibility` | — (`assertion_id` XOR `doc_id`) | `assertion_id`, `doc_id`, `version`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter` | Serialized `VisibilityExplanation` |
-| `qcce_query` | `question` | `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `mode`, `hops`, `diff_revs`, `scope_id`, `max_items`, `include_review_flagged`, `include_quotes` | Zero-LLM `QcceSynthesisResult` (`used_llm_calls = 0`) |
+| Method                | Required Params                 | Optional Params                                                                                                                                                                          | Result                                                |
+| --------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `meta`                | —                               | —                                                                                                                                                                                        | `repo_meta` dictionary                                |
+| `list_refs`           | —                               | —                                                                                                                                                                                        | Array of `{ref_name, ref_kind, commit_id}`            |
+| `create_branch`       | `branch_name`                   | `from_rev` (default `HEAD`)                                                                                                                                                              | `{branch_name, ref_name, commit_id}`                  |
+| `list_commits`        | —                               | `rev`, `max_reveal_ordinal`, `scope_id`                                                                                                                                                  | Array of serialized `CommitRecord` objects            |
+| `stage_ops`           | `ops`                           | `slot`, `branch_name`, `base_commit_id`                                                                                                                                                  | Serialized `StagingResult`                            |
+| `commit`              | `message`, `reveal_ordinal`     | `reveal_char_end`, `stage`, `author_kind`, `author_id`, `primary_scope_id`, `branch_name`, `slot`, `extra_parents`, `chapter_boundary`, `checkpoint_config`, `expected_parent_commit_id` | Serialized `CommitRecord`                             |
+| `project_view`        | —                               | `rev`, `max_reveal_ordinal`, `max_reveal_char_end`, `as_of`, `read_only`, `valid_time_mode`, `scope_filter`, `use_checkpoints`, `use_cache`                                              | Serialized `ProjectedStateView` with `state_hash`     |
+| `project_local_state` | —                               | `entity_ids`, `assertion_ids`, `doc_ids`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter`                                                                           | Serialized `ProjectedState` with `state_hash`         |
+| `run_doctor`          | —                               | `check_horizons`, `check_char_cutoffs`, `max_horizons`, `max_char_cutoffs`, `since_commit_id`                                                                                            | Serialized `DoctorReport`                             |
+| `explain_visibility`  | — (`assertion_id` XOR `doc_id`) | `assertion_id`, `doc_id`, `version`, `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `scope_filter`                                                                                | Serialized `VisibilityExplanation`                    |
+| `qcce_query`          | `question`                      | `rev`, `max_reveal_ordinal`, `max_char_end`, `as_of`, `mode`, `hops`, `diff_revs`, `scope_id`, `max_items`, `include_review_flagged`, `include_quotes`                                   | Zero-LLM `QcceSynthesisResult` (`used_llm_calls = 0`) |
 
 ### Error Codes
 
-| Code | Meaning | Notes |
-| --- | --- | --- |
-| `-32700` | Parse error | Malformed UTF-8 or JSON body |
-| `-32600` | Invalid Request | Invalid JSON-RPC 2.0 envelope |
-| `-32601` | Method not found | Unknown RPC method |
-| `-32602` | Invalid params | Unknown, missing, or ill-typed parameters |
-| `-32001` | Commit conflict | CAS `CommitConflictError`; `error.data` includes `branch_name`, `expected_parent_commit_id`, and `actual_head_commit_id` |
-| `-32000` | Server domain error | `ProfileMismatchError` or `SchemaMigrationError` |
-| `-32603` | Internal error | Unexpected kernel failure (sanitized message) |
+| Code     | Meaning             | Notes                                                                                                                    |
+| -------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `-32700` | Parse error         | Malformed UTF-8 or JSON body                                                                                             |
+| `-32600` | Invalid Request     | Invalid JSON-RPC 2.0 envelope                                                                                            |
+| `-32601` | Method not found    | Unknown RPC method                                                                                                       |
+| `-32602` | Invalid params      | Unknown, missing, or ill-typed parameters                                                                                |
+| `-32001` | Commit conflict     | CAS `CommitConflictError`; `error.data` includes `branch_name`, `expected_parent_commit_id`, and `actual_head_commit_id` |
+| `-32000` | Server domain error | `ProfileMismatchError` or `SchemaMigrationError`                                                                         |
+| `-32603` | Internal error      | Unexpected kernel failure (sanitized message)                                                                            |
 
 ### TypeScript / JVM SDK Integration Example
 

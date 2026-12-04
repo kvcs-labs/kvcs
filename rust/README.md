@@ -1,8 +1,8 @@
 # Experimental Sans-I/O Replay Kernel
 
 `kvcs-kernel` is a Rust prototype with experimental WASM and PyO3 bindings.
-It does not replace the Python projector. The WASM artifacts and optional
-Python wheel are built locally, not published. A C API is not yet implemented.
+It does not replace the Python projector. The Rust source, optional Python
+wheel, and prebuilt WASM are distributed separately. A C API is not yet implemented.
 The original parity baseline
 is KVCS `v0.0.3` (`a788eed`); reference operations are compared against the
 corrected Python projector in this repository. The prototype replays grounded
@@ -55,6 +55,12 @@ across the supported subset does not imply full kernel compatibility.
 
 ## WASM Binding
 
+For `0.1.0`, use `kvcs-wasm-0.1.0-web.tar.gz` and `SHA256SUMS` from the
+[Rust release](https://github.com/kvcs-labs/kvcs/releases/tag/rust-v0.1.0).
+Run `sha256sum --ignore-missing --check SHA256SUMS` next to the archive before
+extracting it. Keep the binary, ESM glue, and declarations from the same archive
+together. The standalone `.wasm` is also available, but it still needs the matching glue.
+
 The build generates ESM glue, TypeScript declarations, and
 `kvcs_wasm_bg.wasm` in `rust/target/kvcs-wasm-web/`. Initialize the glue with
 `initSync({ module })` using a compiled `WebAssembly.Module` before calling
@@ -65,20 +71,39 @@ once to retrieve the bytes, and call `result.free()` in a `finally` block.
 The returned byte array remains usable after freeing the result.
 
 The host test loads this ES module without a Python process. It does not verify
-Workers bundling, deployment, or resource limits. The TypeScript SDK can use
-the binding through its opt-in local replay entry point.
+Workers deployment or resource limits. Use `@kvcs/sdk@0.1.0` and import
+`createLocalReplay` from `@kvcs/sdk/local` to use this binding through the
+TypeScript SDK. The npm package does not bundle the WASM files.
 
 ## Optional CPython Binding
 
-Build the separate `kvcs-native` wheel from the repository root:
+The `kvcs-native` distribution targets regular CPython 3.11+ on Linux x86-64
+with glibc 2.28 or newer. To install version `0.1.0` from PyPI, run:
+
+```sh
+python -m pip install kvcs-native==0.1.0
+```
+
+It can be used without installing the base `kvcs` package. Pass the original
+authorized snapshot bytes directly to the extension:
+
+```python
+from kvcs_native import replay_json
+
+canonical_state, state_hash, hidden_operations = replay_json(snapshot_bytes)
+```
+
+The extension raises `kvcs_native.ReplayError` with a stable kernel error code
+when replay rejects a snapshot. To build the wheel from source, run this from
+the repository root:
 
 ```sh
 uv build --wheel --out-dir rust/target/native-dist rust/crates/kvcs-py
 ```
 
-Install the resulting wheel alongside `kvcs` in the application environment.
-It targets the CPython 3.11 stable ABI (`cp311-abi3`) and is platform-specific.
 The base `kvcs` wheel remains pure Python and does not depend on the extension.
+The following convenience wrapper is available from this repository's Python
+source, but not in the PyPI `kvcs==0.0.3` artifact:
 
 ```python
 from kvcs_core.native import replay_json
@@ -149,3 +174,11 @@ It publishes `kvcs-kernel` first and waits for the index before publishing
 registry before retrying and publish only the missing packages. Never use a
 checked-in credential or print the token. These uploads distribute Rust source
 only; wheels, npm packages, and generated WASM have separate release processes.
+
+## Native Wheel Release
+
+After the corresponding `rust-v<version>` tag is available, dispatch the
+**Native Wheel** workflow from `main` with the same version, without the `rust-v`
+prefix. The workflow builds a manylinux x86-64 wheel from that tag and checks it
+against the shared replay fixtures on CPython 3.11 and 3.14 before publishing it
+using the PyPI environment. It does not release the base `kvcs` package.
