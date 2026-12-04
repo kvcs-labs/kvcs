@@ -124,6 +124,7 @@ class KvcsRpcDispatcher:
         self._methods = {
             "meta": self._rpc_meta,
             "list_refs": self._rpc_list_refs,
+            "create_branch": self._rpc_create_branch,
             "list_commits": self._rpc_list_commits,
             "stage_ops": self._rpc_stage_ops,
             "commit": self._rpc_commit,
@@ -190,6 +191,25 @@ class KvcsRpcDispatcher:
     def _rpc_list_refs(self, params: dict[str, Any]) -> list[dict[str, str]]:
         _validate_keys(params, allowed=frozenset())
         return self._repo.list_refs()
+
+    def _rpc_create_branch(self, params: dict[str, Any]) -> dict[str, str]:
+        _validate_keys(
+            params,
+            allowed=frozenset({"branch_name", "from_rev"}),
+            required=frozenset({"branch_name"}),
+        )
+        branch_name = params["branch_name"]
+        if not isinstance(branch_name, str) or not branch_name.strip():
+            raise _InvalidParamsError("'branch_name' must be a non-empty string")
+        from_rev = params.get("from_rev", "HEAD")
+        if not isinstance(from_rev, str) or not from_rev:
+            raise _InvalidParamsError("'from_rev' must be a non-empty string")
+        commit_id = self._repo.create_branch(branch_name, from_rev=from_rev)
+        return {
+            "branch_name": branch_name,
+            "ref_name": f"refs/heads/{branch_name}",
+            "commit_id": commit_id,
+        }
 
     def _rpc_list_commits(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         _validate_keys(
