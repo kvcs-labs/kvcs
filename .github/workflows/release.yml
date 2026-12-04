@@ -92,6 +92,9 @@ jobs:
     needs: [verify, test-and-build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.target_ref }}
       - uses: actions/download-artifact@v8
         with:
           name: kvcs-dist
@@ -102,5 +105,6 @@ jobs:
         run: |
           gh release create "${{ needs.verify.outputs.tag_name }}" \
             dist/* \
+            --repo "${{ github.repository }}" \
             --title "kvcs ${{ needs.verify.outputs.tag_name }}" \
             --generate-notes
