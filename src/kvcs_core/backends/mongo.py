@@ -23,6 +23,7 @@ from kvcs_core.storage import (
     CommitConflictError,
     InMemoryLedgerBackend,
     _build_justifications_for_op,
+    _clip_operation_for_prefix,
     _collect_ancestor_chain_from_maps,
     compute_manifest_hash,
 )
@@ -975,9 +976,8 @@ class MongoLedgerBackend:
             for odoc in op_docs:
                 op_dict = _doc_to_op_dict(odoc)
                 if max_char_end is not None:
-                    ev = op_dict["evidence"]
-                    c_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-                    if c_end > max_char_end:
+                    op_dict = _clip_operation_for_prefix(op_dict, max_char_end)
+                    if op_dict is None:
                         continue
                 mem._commit_ops_by_id[op_dict["op_id"]] = op_dict
                 mem._commit_ops_by_commit[op_dict["commit_id"]].append(op_dict)

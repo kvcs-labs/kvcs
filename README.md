@@ -36,6 +36,9 @@ uv run python -m kvcs_core init --db /tmp/demo.sqlite --work-id demo --edition-k
 uv run python -m kvcs_core status --db /tmp/demo.sqlite
 ```
 
+`just check` requires the [Rust and WASM development tools](rust/README.md#verification).
+Running the Python package does not require those tools.
+
 Install optional storage or graph extras only when targeting external engines (see [docs/backends.md](docs/backends.md)):
 
 ```sh

@@ -90,7 +90,7 @@ def _verify_prefix_non_interference(
                 profile=profile,
                 registry=registry,
                 rev="refs/heads/main",
-                max_reveal_ordinal=None,
+                max_reveal_ordinal=h,
                 use_checkpoints=False,
             )
         finally:
@@ -300,7 +300,6 @@ def _verify_char_prefix_non_interference(
             max_reveal_ordinal=ordinal,
             max_char_end=char_cutoff,
             tip_commit_id=included_ids[-1],
-            included_commit_ids=included_ids,
         )
         try:
             prefix_state = project_state_from_conn(
@@ -308,6 +307,7 @@ def _verify_char_prefix_non_interference(
                 profile=profile,
                 registry=registry,
                 rev="refs/heads/main",
+                max_reveal_ordinal=ordinal,
                 use_checkpoints=False,
                 use_cache=False,
             )
