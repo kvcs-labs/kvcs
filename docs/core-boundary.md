@@ -14,6 +14,7 @@ the core.
 | `rust/crates/kvcs-py/`           | CPython byte binding; no ledger rules.                                                                       |
 | `rust/crates/kvcs-wasm/`         | WebAssembly byte binding; no ledger rules.                                                                   |
 | `src/kvcs_core/core.py`          | Typed Python inputs, results, and error translation for the Rust API.                                        |
+| `bindings/js/`                   | JavaScript and TypeScript package wrapping the WASM binding.                                                 |
 | `src/kvcs_core/` (existing APIs) | Existing Python repository, storage, CLI, and RPC compatibility. These do not switch to Rust implicitly.     |
 | `rust/crates/kvcs-kernel/tests/` | Pure Rust checks and shared, synthetic compatibility vectors.                                                |
 | `rust/tests/`                    | Tests of the actual bindings and installed packages.                                                         |

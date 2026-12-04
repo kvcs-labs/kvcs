@@ -58,12 +58,17 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
       - name: Install WASM build tools
         run: |
           rustup target add wasm32-unknown-unknown
           cargo install --locked wasm-bindgen-cli --version '=0.2.130'
-      - name: Build and run WASM replay parity tests
-        run: bash rust/check-wasm.sh
+      - name: Build and verify the JavaScript package
+        run: |
+          bash rust/pack-js-core.sh
+          bash rust/check-js-core.sh
 
   actionlint:
     name: Actionlint

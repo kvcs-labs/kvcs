@@ -146,6 +146,31 @@ assert result.origins[0].evidence == span
 and `NATIVE_INCOMPATIBLE` for missing or older replay-only extensions. The typed
 interface does not read from or write to any repository.
 
+## Core Binding Inputs
+
+Both the CPython byte API and [`@kvcs/core`](../bindings/js/README.md) use the
+same UTF-8 JSON inputs. The `version` field is `1` for both functions:
+
+- Validation: `{version, snapshot, commit}`. Supply the candidate separately,
+  not in `snapshot.commits`. Validation does not reserve an ID or a branch head.
+- Projection: `{version, snapshot, revision, horizon}`. `revision` is the tip
+  commit ID. `horizon` can be `{}` or set inclusive `max_reveal_ordinal` and
+  `max_char_end` bounds. Only ancestors of `revision` are projected.
+
+`snapshot` contains `main_scope_title`, `commits`, and optionally
+`referenced_ops`. Use the commit, operation, evidence, and reference fields
+listed in the [replay contract](#replay-contract). Canonical projection bytes
+are separate from provenance JSON. Each provenance record identifies the
+visible entity or name, the applying commit and operation, optional pick
+source or replacement index, and the evidence span. Hidden effects do not
+produce provenance records.
+
+Build and test the npm tarball with `bash rust/pack-js-core.sh` and
+`bash rust/check-js-core.sh`. Bun and `jq` are required by this packaging check.
+The `js-v0.0.x` tags trigger the JavaScript release workflow, separate from the
+Python and crates.io releases. An authorized npm maintainer must configure
+publishing for `@kvcs/core` in the `npm` GitHub environment before publication.
+
 ## Verification
 
 Run `just check` from the repository root. In addition to Cargo, rustfmt, and

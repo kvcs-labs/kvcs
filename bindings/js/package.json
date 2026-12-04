@@ -1,0 +1,29 @@
+{
+  "name": "@kvcs/core",
+  "version": "0.0.1",
+  "description": "Storage-independent KVCS validation and projection via WebAssembly",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kvcs-labs/kvcs.git",
+    "directory": "bindings/js"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./kvcs.wasm": "./kvcs_wasm_bg.wasm"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "kvcs_wasm.js",
+    "kvcs_wasm_bg.wasm",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
