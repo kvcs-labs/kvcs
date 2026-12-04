@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +15,7 @@ from kvcs_core.projector import (
     diff_states,
     project_state_from_conn,
 )
+from kvcs_core.storage import _as_backend
 from kvcs_core.store import KvcsRepository
 
 _REV_ORD_RE = re.compile(r"^(?:rev[_:]?)?(\d+)$", re.IGNORECASE)
@@ -46,7 +46,7 @@ def build_resume_compact(
     nested scopes never flood ``scope:main`` and prompts stay <= ``max_bytes``.
     """
     state = project_state_from_conn(
-        repo.conn,
+        _as_backend(repo),
         profile=getattr(repo, "profile", None),
         registry=getattr(repo, "registry", None),
         rev="refs/heads/main",
@@ -277,8 +277,9 @@ class KvcsToolSession:
     ) -> dict[str, Any]:
         """Horizon-locked keyword search across entities, names, mentions, and assertions."""
         q = query.strip().lower()
+        backend = _as_backend(self.repo)
         state = project_state_from_conn(
-            self.repo.conn,
+            backend,
             profile=getattr(self.repo, "profile", None),
             registry=getattr(self.repo, "registry", None),
             rev="refs/heads/main",
@@ -357,12 +358,9 @@ class KvcsToolSession:
             ):
                 continue
             if entity_id is not None:
-                op_rows = self.repo.conn.execute(
-                    "SELECT target_id, payload_json FROM commit_ops WHERE commit_id = ?",
-                    (c.commit_id,),
-                ).fetchall()
+                op_rows = _as_backend(self.repo).list_commit_ops(commit_id=c.commit_id)
                 hit = any(
-                    str(r["target_id"]) == entity_id or entity_id in str(r["payload_json"])
+                    str(r["target_id"]) == entity_id or entity_id in canonical_json(r["payload"])
                     for r in op_rows
                 )
                 if not hit:
@@ -391,26 +389,34 @@ class KvcsToolSession:
 
     def kvcs_blame(self, object_id: str, *, limit: int = 20) -> dict[str, Any]:
         """Trace introducing/modifying commits, spans, and TMS impacts for *object_id*."""
-        conn: sqlite3.Connection = self.repo.conn
-        rows = conn.execute(
-            """
-            SELECT o.op_id, o.op_kind, o.scope_id, o.target_id, o.payload_json, o.evidence_json,
-                   c.commit_id, c.reveal_ordinal, c.message
-            FROM commit_ops o
-            JOIN commits c ON o.commit_id = c.commit_id
-            WHERE c.reveal_ordinal <= ?
-              AND (o.target_id = ? OR o.payload_json LIKE ?)
-            ORDER BY c.reveal_ordinal ASC, o.op_order ASC
-            """,
-            (self.max_reveal_ordinal, object_id, f"%{object_id}%"),
-        ).fetchall()
+        backend = _as_backend(self.repo)
+        matched_rows: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+        commit_cache: dict[str, dict[str, Any] | None] = {}
+        for row in backend.list_commit_ops():
+            if str(row["target_id"]) != object_id and object_id not in canonical_json(
+                row["payload"]
+            ):
+                continue
+            cid = str(row["commit_id"])
+            if cid not in commit_cache:
+                commit_cache[cid] = backend.get_commit_dict(cid)
+            c_dict = commit_cache[cid]
+            if c_dict is None:
+                continue
+            r_ord = int(c_dict["reveal_ordinal"])
+            if r_ord > self.max_reveal_ordinal:
+                continue
+            matched_rows.append((r_ord, int(row["op_order"]), row, c_dict))
+
+        matched_rows.sort(key=lambda item: (item[0], item[1]))
         items: list[dict[str, Any]] = []
-        for row in rows:
-            ev = json.loads(str(row["evidence_json"]))
+        for r_ord, _op_ord, row, c_dict in matched_rows:
+            ev = row["evidence"]
+            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
             if (
                 self.max_char_end is not None
-                and int(row["reveal_ordinal"]) == self.max_reveal_ordinal
-                and int(ev.get("char_end", 0)) > self.max_char_end
+                and r_ord == self.max_reveal_ordinal
+                and ev_char_end > self.max_char_end
             ):
                 continue
             compact_ev: dict[str, Any] = {}
@@ -422,8 +428,8 @@ class KvcsToolSession:
             items.append(
                 {
                     "op_id": str(row["op_id"]),
-                    "commit_id": str(row["commit_id"]),
-                    "reveal_ordinal": int(row["reveal_ordinal"]),
+                    "commit_id": str(c_dict["commit_id"]),
+                    "reveal_ordinal": r_ord,
                     "op_kind": str(row["op_kind"]),
                     "scope_id": str(row["scope_id"]),
                     "target_id": str(row["target_id"]),
@@ -432,7 +438,7 @@ class KvcsToolSession:
             )
         if object_id.startswith("ent_"):
             state_h = project_state_from_conn(
-                conn,
+                backend,
                 profile=getattr(self.repo, "profile", None),
                 registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
@@ -454,7 +460,7 @@ class KvcsToolSession:
             affected_entities: set[str] = set()
             for p_kind, p_id in rel_premises:
                 sub = compute_tms_impact_set(
-                    conn,
+                    backend,
                     premise_kind=p_kind,
                     premise_id=p_id,
                     max_reveal_ordinal=self.max_reveal_ordinal,
@@ -472,7 +478,7 @@ class KvcsToolSession:
         else:
             tms_kind = "mention" if object_id.startswith("mnt_") else "assertion"
             raw_tms = compute_tms_impact_set(
-                conn,
+                backend,
                 premise_kind=tms_kind,
                 premise_id=object_id,
                 max_reveal_ordinal=self.max_reveal_ordinal,
@@ -498,9 +504,10 @@ class KvcsToolSession:
         mode: str = "scope",
     ) -> dict[str, Any]:
         """Compare two Narrative Scopes or two revisions inside the current spoiler horizon."""
+        backend = _as_backend(self.repo)
         if mode == "scope":
             state_a = project_state_from_conn(
-                self.repo.conn,
+                backend,
                 profile=getattr(self.repo, "profile", None),
                 registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
@@ -509,7 +516,7 @@ class KvcsToolSession:
                 scope_filter=a,
             )
             state_b = project_state_from_conn(
-                self.repo.conn,
+                backend,
                 profile=getattr(self.repo, "profile", None),
                 registry=getattr(self.repo, "registry", None),
                 rev="refs/heads/main",
@@ -529,7 +536,7 @@ class KvcsToolSession:
                             f"{self.max_reveal_ordinal}"
                         )
                     return project_state_from_conn(
-                        self.repo.conn,
+                        backend,
                         profile=getattr(self.repo, "profile", None),
                         registry=getattr(self.repo, "registry", None),
                         rev="refs/heads/main",
@@ -537,7 +544,7 @@ class KvcsToolSession:
                         max_char_end=self.max_char_end,
                     )
                 return project_state_from_conn(
-                    self.repo.conn,
+                    backend,
                     profile=getattr(self.repo, "profile", None),
                     registry=getattr(self.repo, "registry", None),
                     rev=spec,

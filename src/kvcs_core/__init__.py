@@ -2,6 +2,7 @@
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
 from kvcs_core import (
+    backends,
     compression,
     explain,
     ingest,
@@ -10,8 +11,10 @@ from kvcs_core import (
     qcce,
     retrieval,
     server,
+    storage,
     views,
 )
+from kvcs_core.backends import SqliteLedgerBackend, require_optional_dependency
 from kvcs_core.citations import citation_closure
 from kvcs_core.compression import (
     active_checkpoint_codec,
@@ -143,6 +146,19 @@ from kvcs_core.retrieval import (
 )
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
 from kvcs_core.server import KvcsHttpServer, KvcsRpcDispatcher, create_http_server
+from kvcs_core.storage import (
+    DEFAULT_BACKEND_REGISTRY,
+    BackendRegistry,
+    BlobStore,
+    CommitEvent,
+    CommitHook,
+    FileSystemBlobStore,
+    InMemoryBlobStore,
+    InMemoryLedgerBackend,
+    LedgerBackend,
+    open_repository,
+    register_backend,
+)
 from kvcs_core.store import CommitConflictError, ContentPurgeHook, KvcsRepository
 from kvcs_core.tools import KvcsToolSession, build_resume_compact
 from kvcs_core.views import (
@@ -165,6 +181,7 @@ from kvcs_core.views import (
 
 __all__ = [
     "BUDGET_TIERS",
+    "DEFAULT_BACKEND_REGISTRY",
     "DEFAULT_REGISTRY",
     "GENERIC_PROFILE",
     "KVCS_SCHEMA_VERSION",
@@ -173,13 +190,17 @@ __all__ = [
     "AssertionView",
     "AuthorKind",
     "AuthorityPolicy",
+    "BackendRegistry",
     "BindingStatus",
+    "BlobStore",
     "BudgetLimits",
     "BudgetTier",
     "ChatResponse",
     "CheckpointConfig",
     "ClosureEvidenceItem",
     "CommitConflictError",
+    "CommitEvent",
+    "CommitHook",
     "CommitRecord",
     "CommitStage",
     "ContentPurgeHook",
@@ -196,6 +217,7 @@ __all__ = [
     "EntityView",
     "EvidenceBundle",
     "FederatedWorkspace",
+    "FileSystemBlobStore",
     "GenericSpanPolicy",
     "GenericSplitPolicy",
     "GraphDiff",
@@ -204,6 +226,8 @@ __all__ = [
     "HorizonFilteredRetriever",
     "HorizonPolicy",
     "IdentityLinkView",
+    "InMemoryBlobStore",
+    "InMemoryLedgerBackend",
     "InMemoryLexicalRetriever",
     "IndexableRecord",
     "IngestionRejectedError",
@@ -215,6 +239,7 @@ __all__ = [
     "KvcsRpcDispatcher",
     "KvcsToolSession",
     "KvcsUri",
+    "LedgerBackend",
     "LlmChatCallable",
     "MentionBindingView",
     "MentionKind",
@@ -246,6 +271,7 @@ __all__ = [
     "SourceSpan",
     "SpanPolicy",
     "SplitPolicy",
+    "SqliteLedgerBackend",
     "StagingResult",
     "TextChunk",
     "ToolResponseMeta",
@@ -253,6 +279,7 @@ __all__ = [
     "VisibilityReason",
     "VisibilityReasonCode",
     "active_checkpoint_codec",
+    "backends",
     "build_closure_bundle",
     "build_resume_compact",
     "canonical_json",
@@ -281,6 +308,7 @@ __all__ = [
     "migrations",
     "needs_migration",
     "new_ulid",
+    "open_repository",
     "ops",
     "parse_kvcs_uri",
     "parse_strict_json_object",
@@ -288,14 +316,17 @@ __all__ = [
     "project_state",
     "project_view",
     "qcce",
+    "register_backend",
     "register_profile",
     "registered_profile_ids",
+    "require_optional_dependency",
     "retrieval",
     "run_doctor",
     "select_closed_edges",
     "server",
     "sha256_hex",
     "span_for_substring",
+    "storage",
     "to_source_span",
     "validate_profile_compatibility",
     "views",

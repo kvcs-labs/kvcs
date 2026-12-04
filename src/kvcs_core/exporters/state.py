@@ -12,10 +12,7 @@ from typing import Any
 
 from kvcs_core.projector import project_state_from_conn
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
-
-
-def _as_conn(repo: Any) -> Any:
-    return repo.conn if hasattr(repo, "conn") else repo
+from kvcs_core.storage import _as_backend
 
 
 def _strip_quotes(node: Any) -> Any:
@@ -51,7 +48,7 @@ def export_state(
     Raises:
         ValueError: If ``publication`` is requested and the doctor reports a violation.
     """
-    conn = _as_conn(repo)
+    backend = _as_backend(repo)
     if publication:
         from kvcs_core.doctor import run_doctor
 
@@ -60,7 +57,7 @@ def export_state(
             raise ValueError(f"Publication export blocked by kvcs doctor: {report.violations}")
 
     state = project_state_from_conn(
-        conn,
+        backend,
         profile=getattr(repo, "profile", None),
         registry=getattr(repo, "registry", None),
         rev=rev,
@@ -70,8 +67,7 @@ def export_state(
     payload: Any = state.to_canonical_dict()
     if publication:
         payload = _strip_quotes(payload)
-    meta_rows = conn.execute("SELECT key, value FROM repo_meta").fetchall()
-    meta = {str(row["key"]): str(row["value"]) for row in meta_rows}
+    meta = backend.get_meta()
     return {
         "kvcs_schema_version": KVCS_SCHEMA_VERSION,
         "publication": publication,

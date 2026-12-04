@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import json
-import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -26,6 +24,7 @@ from kvcs_core.projector import (
     project_state,
     resolve_revision,
 )
+from kvcs_core.storage import LedgerBackend, _as_backend
 
 _TERMINAL_STATUS_STRINGS: frozenset[str] = frozenset(str(s) for s in TERMINAL_EPISTEMIC_STATUSES)
 
@@ -156,21 +155,12 @@ class _CandidateOp:
     source_reveal_ordinal: int | None = None
 
 
-def _as_conn(repo_or_conn: Any) -> sqlite3.Connection:
-    if isinstance(repo_or_conn, sqlite3.Connection):
-        return repo_or_conn
-    return repo_or_conn.conn
-
-
-def _resolve_profile(repo_or_conn: Any, conn: sqlite3.Connection) -> Profile:
+def _resolve_profile(repo_or_conn: Any, backend: LedgerBackend) -> Profile:
     explicit = getattr(repo_or_conn, "profile", None)
     if explicit is not None:
         return explicit
     registry = getattr(repo_or_conn, "registry", None) or DEFAULT_REGISTRY
-    rows = conn.execute(
-        "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
-    ).fetchall()
-    meta_map = {str(r["key"]): str(r["value"]) for r in rows}
+    meta_map = backend.get_meta()
     if "profile_id" in meta_map:
         stored_id = meta_map["profile_id"]
         stored_ver = meta_map.get("profile_version", "")
@@ -225,8 +215,8 @@ def _supersession_applies(edge: Mapping[str, Any], as_of: str | None) -> bool:
 
 
 def _lineage_superseded_ops(
-    conn: sqlite3.Connection,
-    chain: list[sqlite3.Row],
+    backend: LedgerBackend,
+    chain: list[dict[str, Any]],
     *,
     max_reveal_ordinal: int | None,
     max_char_end: int | None,
@@ -238,18 +228,14 @@ def _lineage_superseded_ops(
         r_ord = int(crow["reveal_ordinal"])
         if max_reveal_ordinal is not None and r_ord > max_reveal_ordinal:
             continue
-        rows = conn.execute(
-            "SELECT op_kind, payload_json, evidence_json FROM commit_ops "
-            "WHERE commit_id = ? ORDER BY op_order ASC",
-            (cid,),
-        ).fetchall()
-        for row in rows:
+        for row in backend.list_commit_ops(commit_id=cid):
             if str(row["op_kind"]) != OpKind.CORRECT_COMMIT:
                 continue
-            ev = json.loads(str(row["evidence_json"]))
-            if max_char_end is not None and int(ev.get("char_end", 0)) > max_char_end:
+            ev = row["evidence"]
+            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+            if max_char_end is not None and ev_char_end > max_char_end:
                 continue
-            pl = json.loads(str(row["payload_json"]))
+            pl = row["payload"]
             sup_id = pl.get("superseded_op_id")
             if sup_id:
                 superseded[str(sup_id)] = (cid, r_ord)
@@ -411,8 +397,8 @@ def _diagnose_missing_candidates(
 
 
 def _collect_assertion_candidates(
-    conn: sqlite3.Connection,
-    chain: list[sqlite3.Row],
+    backend: LedgerBackend,
+    chain: list[dict[str, Any]],
     assertion_id: str,
 ) -> list[_CandidateOp]:
     """Collect lineage operations that create *assertion_id* in topological order."""
@@ -421,11 +407,9 @@ def _collect_assertion_candidates(
     cherry_base = assertion_id.split("@", 1)[0] if "@" in assertion_id else None
     cherry_scope = assertion_id.split("@", 1)[1] if "@" in assertion_id else None
 
-    rows = conn.execute(
-        "SELECT op_id, commit_id, op_order, op_kind, scope_id, target_id, "
-        "payload_json, evidence_json FROM commit_ops WHERE op_kind IN (?, ?, ?)",
-        (OpKind.ADD_ASSERTION, OpKind.CORRECT_COMMIT, OpKind.CHERRY_PICK_OP),
-    ).fetchall()
+    rows = backend.list_commit_ops(
+        op_kind=(OpKind.ADD_ASSERTION, OpKind.CORRECT_COMMIT, OpKind.CHERRY_PICK_OP)
+    )
 
     raw_matches: list[tuple[int, int, _CandidateOp]] = []
     for row in rows:
@@ -439,9 +423,9 @@ def _collect_assertion_candidates(
         op_kind = str(row["op_kind"])
         op_scope = str(row["scope_id"])
         target_id = str(row["target_id"])
-        pl = json.loads(str(row["payload_json"]))
-        ev = json.loads(str(row["evidence_json"]))
-        ev_char_end = int(ev.get("char_end", 0))
+        pl = row["payload"]
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
 
         if op_kind == OpKind.ADD_ASSERTION:
             aid = str(pl.get("assertion_id") or target_id)
@@ -484,19 +468,14 @@ def _collect_assertion_candidates(
             if str(pl.get("target_scope_id") or "") != cherry_scope:
                 continue
             src_op_id = str(pl.get("source_op_id") or "")
-            src_row = conn.execute(
-                """
-                SELECT o.commit_id, o.op_kind, o.target_id, o.payload_json, c.reveal_ordinal
-                FROM commit_ops o
-                JOIN commits c ON o.commit_id = c.commit_id
-                WHERE o.op_id = ?
-                """,
-                (src_op_id,),
-            ).fetchone()
+            src_row = backend.get_op(src_op_id)
             if src_row is not None and str(src_row["op_kind"]) == OpKind.ADD_ASSERTION:
-                src_pl = json.loads(str(src_row["payload_json"]))
+                src_pl = src_row["payload"]
                 src_aid = str(src_pl.get("assertion_id") or src_row["target_id"])
                 if src_aid == cherry_base:
+                    src_cid = str(src_row["commit_id"])
+                    src_commit = backend.get_commit_dict(src_cid)
+                    src_ord = int(src_commit["reveal_ordinal"]) if src_commit is not None else 0
                     raw_matches.append(
                         (
                             c_ord,
@@ -508,8 +487,8 @@ def _collect_assertion_candidates(
                                 scope_id=op_scope,
                                 char_end=ev_char_end,
                                 source_op_id=src_op_id,
-                                source_in_lineage=str(src_row["commit_id"]) in commit_order,
-                                source_reveal_ordinal=int(src_row["reveal_ordinal"]),
+                                source_in_lineage=src_cid in commit_order,
+                                source_reveal_ordinal=src_ord,
                             ),
                         )
                     )
@@ -519,8 +498,8 @@ def _collect_assertion_candidates(
 
 
 def _collect_document_candidates(
-    conn: sqlite3.Connection,
-    chain: list[sqlite3.Row],
+    backend: LedgerBackend,
+    chain: list[dict[str, Any]],
     doc_id: str,
     version: str | None,
 ) -> list[_CandidateOp]:
@@ -528,11 +507,7 @@ def _collect_document_candidates(
     commit_order = {str(c["commit_id"]): idx for idx, c in enumerate(chain)}
     commit_ordinal = {str(c["commit_id"]): int(c["reveal_ordinal"]) for c in chain}
 
-    rows = conn.execute(
-        "SELECT op_id, commit_id, op_order, op_kind, scope_id, target_id, "
-        "payload_json, evidence_json FROM commit_ops WHERE op_kind IN (?, ?)",
-        (OpKind.REGISTER_DOCUMENT, OpKind.CORRECT_COMMIT),
-    ).fetchall()
+    rows = backend.list_commit_ops(op_kind=(OpKind.REGISTER_DOCUMENT, OpKind.CORRECT_COMMIT))
 
     raw_matches: list[tuple[int, int, _CandidateOp]] = []
     for row in rows:
@@ -545,9 +520,9 @@ def _collect_document_candidates(
         op_id = str(row["op_id"])
         op_kind = str(row["op_kind"])
         op_scope = str(row["scope_id"])
-        pl = json.loads(str(row["payload_json"]))
-        ev = json.loads(str(row["evidence_json"]))
-        ev_char_end = int(ev.get("char_end", 0))
+        pl = row["payload"]
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
 
         if op_kind == OpKind.REGISTER_DOCUMENT:
             if str(pl.get("doc_id") or "") == doc_id and (
@@ -593,31 +568,16 @@ def _collect_document_candidates(
     return [item[2] for item in raw_matches]
 
 
-def _has_incoming_justifications(conn: sqlite3.Connection, assertion_id: str) -> bool:
+def _has_incoming_justifications(backend: LedgerBackend, assertion_id: str) -> bool:
     """Return True when any commit_op targeting *assertion_id* has justification premises."""
-    rows = conn.execute(
-        """
-        SELECT o.target_id, o.payload_json
-        FROM justifications j
-        JOIN commit_ops o ON j.derived_op_id = o.op_id
-        WHERE o.op_kind IN (?, ?)
-        """,
-        (OpKind.ADD_ASSERTION, OpKind.TRANSITION_ASSERTION),
-    ).fetchall()
-    for row in rows:
-        if str(row["target_id"]) == assertion_id:
-            return True
-        pl = json.loads(str(row["payload_json"]))
-        if str(pl.get("assertion_id") or "") == assertion_id:
-            return True
-    return False
+    return backend.has_incoming_justifications(assertion_id)
 
 
 def _collect_tms_causes(
     repo_or_conn: Any,
-    conn: sqlite3.Connection,
+    backend: LedgerBackend,
     state: ProjectedState,
-    chain: list[sqlite3.Row],
+    chain: list[dict[str, Any]],
     *,
     assertion_id: str,
     rev: str,
@@ -627,7 +587,7 @@ def _collect_tms_causes(
     scope_filter: str | None,
 ) -> tuple[str | None, tuple[dict[str, Any], ...], list[VisibilityReason]]:
     """Inspect active terminal, retracted, and superseded TMS premises affecting *assertion_id*."""
-    if not _has_incoming_justifications(conn, assertion_id):
+    if not _has_incoming_justifications(backend, assertion_id):
         return None, (), []
 
     terminal_aids = {
@@ -641,21 +601,18 @@ def _collect_tms_causes(
         if max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= max_reveal_ordinal
     }
     extra_terminal_aids: set[str] = set()
-    for row in conn.execute(
-        "SELECT op_id, commit_id, scope_id, target_id, payload_json, evidence_json "
-        "FROM commit_ops WHERE op_kind = ?",
-        (OpKind.TRANSITION_ASSERTION,),
-    ).fetchall():
+    for row in backend.list_commit_ops(op_kind=OpKind.TRANSITION_ASSERTION):
         if str(row["commit_id"]) not in commit_ids_in_horizon:
             continue
         if str(row["op_id"]) in state.superseded_ops:
             continue
         if scope_filter is not None and str(row["scope_id"]) != scope_filter:
             continue
-        ev = json.loads(str(row["evidence_json"]))
-        if max_char_end is not None and int(ev.get("char_end", 0)) > max_char_end:
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+        if max_char_end is not None and ev_char_end > max_char_end:
             continue
-        pl = json.loads(str(row["payload_json"]))
+        pl = row["payload"]
         if str(pl.get("to_status") or "") in _TERMINAL_STATUS_STRINGS:
             extra_terminal_aids.add(str(pl.get("assertion_id") or row["target_id"]))
 
@@ -748,8 +705,8 @@ def _collect_tms_causes(
 
 def _explain_assertion(
     repo_or_conn: Any,
-    conn: sqlite3.Connection,
-    chain: list[sqlite3.Row],
+    backend: LedgerBackend,
+    chain: list[dict[str, Any]],
     *,
     assertion_id: str,
     rev: str,
@@ -813,12 +770,12 @@ def _explain_assertion(
                 )
 
         superseded_ops = _lineage_superseded_ops(
-            conn,
+            backend,
             chain,
             max_reveal_ordinal=max_reveal_ordinal,
             max_char_end=max_char_end,
         )
-        candidates = _collect_assertion_candidates(conn, chain, assertion_id)
+        candidates = _collect_assertion_candidates(backend, chain, assertion_id)
         reasons = _diagnose_missing_candidates(
             candidates,
             target_label=f"Assertion '{assertion_id}'",
@@ -875,7 +832,7 @@ def _explain_assertion(
 
     tms_tier, tms_causes, tms_reasons = _collect_tms_causes(
         repo_or_conn,
-        conn,
+        backend,
         state,
         chain,
         assertion_id=assertion_id,
@@ -1033,9 +990,9 @@ def _version_suppression_reasons(
 
 def _explain_document(
     repo_or_conn: Any,
-    conn: sqlite3.Connection,
+    backend: LedgerBackend,
     profile: Profile,
-    chain: list[sqlite3.Row],
+    chain: list[dict[str, Any]],
     *,
     doc_id: str,
     version: str | None,
@@ -1061,12 +1018,12 @@ def _explain_document(
         vkey = document_version_key(doc_id, version)
         if vkey not in state.document_version_index:
             superseded_ops = _lineage_superseded_ops(
-                conn,
+                backend,
                 chain,
                 max_reveal_ordinal=max_reveal_ordinal,
                 max_char_end=max_char_end,
             )
-            candidates = _collect_document_candidates(conn, chain, doc_id, version)
+            candidates = _collect_document_candidates(backend, chain, doc_id, version)
             reasons = _diagnose_missing_candidates(
                 candidates,
                 target_label=f"Document version '{vkey}'",
@@ -1132,12 +1089,12 @@ def _explain_document(
     versions = state.document_versions.get(doc_id)
     if not versions:
         superseded_ops = _lineage_superseded_ops(
-            conn,
+            backend,
             chain,
             max_reveal_ordinal=max_reveal_ordinal,
             max_char_end=max_char_end,
         )
-        candidates = _collect_document_candidates(conn, chain, doc_id, None)
+        candidates = _collect_document_candidates(backend, chain, doc_id, None)
         reasons = _diagnose_missing_candidates(
             candidates,
             target_label=f"Document '{doc_id}'",
@@ -1265,16 +1222,16 @@ def explain_visibility(
     if scope_filter is not None:
         _require_non_empty_str(scope_filter, "scope_filter")
 
-    conn = _as_conn(repo_or_conn)
-    profile = _resolve_profile(repo_or_conn, conn)
-    resolved_commit_id = resolve_revision(conn, rev)
-    chain = collect_ancestor_chain(conn, resolved_commit_id)
+    backend = _as_backend(repo_or_conn)
+    profile = _resolve_profile(repo_or_conn, backend)
+    resolved_commit_id = resolve_revision(backend, rev)
+    chain = collect_ancestor_chain(backend, resolved_commit_id)
 
     if assertion_id is not None:
         norm_aid = _require_non_empty_str(assertion_id, "assertion_id")
         return _explain_assertion(
             repo_or_conn,
-            conn,
+            backend,
             chain,
             assertion_id=norm_aid,
             rev=rev,
@@ -1288,7 +1245,7 @@ def explain_visibility(
     norm_doc_id = _require_non_empty_str(doc_id, "doc_id")
     return _explain_document(
         repo_or_conn,
-        conn,
+        backend,
         profile,
         chain,
         doc_id=norm_doc_id,

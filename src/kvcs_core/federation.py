@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+from kvcs_core.models import OpKind
 from kvcs_core.projector import (
     ProjectedState,
     compute_tms_impact_set,
     project_local_state,
     project_state,
 )
+from kvcs_core.storage import _as_backend
 from kvcs_core.store import KvcsRepository
 
 
@@ -506,16 +508,14 @@ class FederatedWorkspace:
                                 )
                             next_pending.add(other_id)
 
+                other_backend = _as_backend(other_repo)
                 op_to_target: dict[str, str] = {}
-                for row in other_repo.conn.execute(
-                    "SELECT op_id, target_id, op_kind FROM commit_ops"
-                ).fetchall():
-                    if str(row["op_kind"]) in ("add_assertion", "correct_commit"):
-                        op_to_target[str(row["op_id"])] = str(row["target_id"])
+                for row in other_backend.list_commit_ops(
+                    op_kind=(OpKind.ADD_ASSERTION, OpKind.CORRECT_COMMIT)
+                ):
+                    op_to_target[str(row["op_id"])] = str(row["target_id"])
 
-                jrows = other_repo.conn.execute(
-                    "SELECT derived_op_id, premise_kind, premise_id, relation FROM justifications"
-                ).fetchall()
+                jrows = other_backend.list_justifications()
                 for jrow in jrows:
                     pid = str(jrow["premise_id"])
                     if pid not in impacted_external_uris:
