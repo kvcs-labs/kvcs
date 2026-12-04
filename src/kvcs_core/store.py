@@ -11,6 +11,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from kvcs_core.backends.sqlite import SqliteLedgerBackend
 from kvcs_core.compression import compress_checkpoint
+from kvcs_core.graph_store import GraphProjectionStore
 from kvcs_core.ids import canonical_json, document_version_key, new_ulid, sha256_hex
 from kvcs_core.migrations import (
     SchemaMigrationError,
@@ -122,6 +123,7 @@ class KvcsRepository:
         registry: ProfileRegistry | None = None,
         blob_store: BlobStore | None = None,
         commit_hooks: Sequence[CommitHook] = (),
+        projection_stores: Sequence[GraphProjectionStore] = (),
     ) -> None:
         """Initialize an open repository wrapper.
 
@@ -133,6 +135,7 @@ class KvcsRepository:
                 (defaults to :data:`DEFAULT_REGISTRY`).
             blob_store: Optional :class:`BlobStore` attached to the repository.
             commit_hooks: Optional sequence of :class:`CommitHook` listeners.
+            projection_stores: Optional sequence of :class:`GraphProjectionStore` listeners.
         """
         if isinstance(conn_or_backend, sqlite3.Connection):
             self._backend: LedgerBackend = SqliteLedgerBackend(
@@ -157,6 +160,9 @@ class KvcsRepository:
         self._commit_hooks: list[CommitHook] = []
         for hook in commit_hooks:
             self.register_commit_hook(hook)
+        self._projection_stores: list[GraphProjectionStore] = []
+        for proj_store in projection_stores:
+            self.register_projection_store(proj_store)
         self._purge_hooks: list[ContentPurgeHook | Callable[..., Any]] = []
         self._index_hooks: list[Any] = []
         self._last_commit_index_purges: int = 0
@@ -202,6 +208,62 @@ class KvcsRepository:
             raise TypeError(f"hook must implement CommitHook, got {type(hook)!r}")
         self._commit_hooks.append(hook)
 
+    @property
+    def projection_stores(self) -> tuple[GraphProjectionStore, ...]:
+        """Return registered :class:`GraphProjectionStore` instances."""
+        return tuple(self._projection_stores)
+
+    def register_projection_store(self, store: GraphProjectionStore) -> None:
+        """Register a :class:`GraphProjectionStore` kept synchronized on sealed commits.
+
+        Args:
+            store: Object satisfying the :class:`GraphProjectionStore` protocol.
+
+        Raises:
+            ValueError: If *store* is ``None``.
+            TypeError: If *store* does not satisfy :class:`GraphProjectionStore`.
+        """
+        if store is None:
+            raise ValueError("store must not be None")
+        if not isinstance(store, GraphProjectionStore):
+            raise TypeError(f"store must implement GraphProjectionStore, got {type(store)!r}")
+        self._projection_stores.append(store)
+
+    def sync_projection_stores(
+        self,
+        *,
+        rev: str = "refs/heads/main",
+        max_reveal_ordinal: int | None = None,
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Project *rev* and sync all registered :class:`GraphProjectionStore` instances.
+
+        Args:
+            rev: Git-style ref or commit ID to project.
+            max_reveal_ordinal: Optional disclosure horizon ceiling.
+            as_of: Optional ISO-8601 valid-time filter date.
+
+        Returns:
+            List of summary dictionaries returned by each registered store.
+        """
+        if not self._projection_stores:
+            return []
+        state = project_state_from_conn(
+            self._backend,
+            profile=self.profile,
+            registry=self.registry,
+            rev=rev,
+            max_reveal_ordinal=max_reveal_ordinal,
+            as_of=as_of,
+            use_checkpoints=True,
+        )
+        repo_id = self.meta().get("repo_id", "")
+        state_hash = state.state_hash()
+        return [
+            store.sync_projection(state, repo_id=repo_id, rev=rev, state_hash=state_hash)
+            for store in self._projection_stores
+        ]
+
     def close(self) -> None:
         """Close the underlying storage backend."""
         self._backend.close()
@@ -222,6 +284,7 @@ class KvcsRepository:
         allow_version_upgrade: bool = False,
         blob_store: BlobStore | None = None,
         commit_hooks: Sequence[CommitHook] = (),
+        projection_stores: Sequence[GraphProjectionStore] = (),
     ) -> KvcsRepository:
         """Attach a :class:`KvcsRepository` to an initialized :class:`LedgerBackend`.
 
@@ -283,6 +346,7 @@ class KvcsRepository:
             registry=active_registry,
             blob_store=blob_store,
             commit_hooks=commit_hooks,
+            projection_stores=projection_stores,
         )
 
     @classmethod
@@ -299,6 +363,7 @@ class KvcsRepository:
         default_scope_label: str = "Main Scope",
         blob_store: BlobStore | None = None,
         commit_hooks: Sequence[CommitHook] = (),
+        projection_stores: Sequence[GraphProjectionStore] = (),
     ) -> KvcsRepository:
         """Initialize an empty :class:`LedgerBackend` with metadata and root commit ``c0``.
 
@@ -385,6 +450,7 @@ class KvcsRepository:
             registry=active_registry,
             blob_store=blob_store,
             commit_hooks=commit_hooks,
+            projection_stores=projection_stores,
         )
 
     @classmethod
@@ -1022,8 +1088,9 @@ class KvcsRepository:
         chain = self._backend.collect_ancestor_chain(commit_id)
         depth = max(len(chain) - 1, 0)
         on_interval = cfg.interval_commits > 0 and depth > 0 and depth % cfg.interval_commits == 0
+        projected_state = None
         if cfg.enabled and (on_interval or chapter_boundary):
-            state = project_state_from_conn(
+            projected_state = project_state_from_conn(
                 self._backend,
                 profile=self.profile,
                 registry=self.registry,
@@ -1031,15 +1098,15 @@ class KvcsRepository:
                 use_checkpoints=True,
             )
             blob = compress_checkpoint(
-                canonical_json(state.to_canonical_dict()).encode("utf-8"),
+                canonical_json(projected_state.to_canonical_dict()).encode("utf-8"),
                 prefer=cfg.compression,
             )
             self._backend.save_checkpoint(
                 commit_id=commit_id,
-                state_hash=state.state_hash(),
+                state_hash=projected_state.state_hash(),
                 schema_version=KVCS_SCHEMA_VERSION,
-                entity_count=len(state.entities),
-                assertion_count=len(state.assertions),
+                entity_count=len(projected_state.entities),
+                assertion_count=len(projected_state.assertions),
                 state_blob=blob,
             )
 
@@ -1060,6 +1127,27 @@ class KvcsRepository:
             )
             for hook in self._commit_hooks:
                 hook.on_commit(event)
+        if self._projection_stores:
+            branch_rev = f"refs/heads/{branch_name}"
+            sync_state = (
+                projected_state
+                if projected_state is not None
+                else project_state_from_conn(
+                    self._backend,
+                    profile=self.profile,
+                    registry=self.registry,
+                    rev=branch_rev,
+                    use_checkpoints=True,
+                )
+            )
+            sync_hash = sync_state.state_hash()
+            for proj_store in self._projection_stores:
+                proj_store.sync_projection(
+                    sync_state,
+                    repo_id=repo_id,
+                    rev=branch_rev,
+                    state_hash=sync_hash,
+                )
         return commit_rec
 
     def _extract_retraction_flags(

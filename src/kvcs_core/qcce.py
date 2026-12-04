@@ -12,6 +12,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from kvcs_core.graph_store import GraphProjectionStore
 from kvcs_core.llm_transport import ChatResponse, LlmChatCallable, parse_strict_json_object
 from kvcs_core.models import TERMINAL_EPISTEMIC_STATUSES, GraphDiff, OpKind, PremiseKind
 from kvcs_core.projector import (
@@ -609,11 +610,15 @@ def build_closure_bundle(
     rev: str = "refs/heads/main",
     max_items: int = 40,
     include_review_flagged: bool = True,
+    graph_store: GraphProjectionStore | None = None,
 ) -> EvidenceBundle:
     """Build a deterministic, TMS-checked, horizon-safe ``EvidenceBundle`` for *ir*.
 
     Uses ``project_local_state`` when ``ir.seed_entities`` is non-empty and ``project_state``
-    otherwise. Checks ``compute_tms_impact_set`` against visible terminal assertions,
+    otherwise. When *graph_store* is supplied and ``ir.seed_entities`` is non-empty, queries
+    ``graph_store.query_neighbors(...)`` to pre-narrow/validate candidate assertions while
+    preserving identical ledger horizon (``max_reveal_ordinal`` and ``max_char_end``) and TMS
+    safety guarantees. Checks ``compute_tms_impact_set`` against visible terminal assertions,
     retracted document versions, and superseded document versions so ``INVALIDATED`` and
     terminal assertions are excluded (recorded in ``superseded_ids``) while
     ``SUPPORTS``/``ASSUMES``-derived assertions carry ``needs_review=True``.
@@ -625,20 +630,43 @@ def build_closure_bundle(
         max_items: Maximum number of items retained after deterministic sorting.
         include_review_flagged: When ``False``, excludes ``needs_review`` items from
             the returned ``items`` tuple.
+        graph_store: Optional :class:`GraphProjectionStore` used to pre-narrow/validate
+            multi-hop neighborhood candidates around ``ir.seed_entities``.
 
     Returns:
         An immutable, deterministically ordered ``EvidenceBundle``.
 
     Raises:
+        TypeError: If *graph_store* is supplied and does not implement
+            :class:`GraphProjectionStore`.
         ValueError: If ``max_items < 0`` or revision/horizon inputs are invalid.
     """
     _require_non_negative_int(max_items, "max_items")
+    if graph_store is not None and not isinstance(graph_store, GraphProjectionStore):
+        raise TypeError(
+            f"graph_store must implement GraphProjectionStore, got {type(graph_store)!r}"
+        )
     backend = _as_backend(repo_or_conn)
     proj_as_of = None if ir.mode == QueryMode.INTERVAL_SOFT else ir.as_of
 
     hop_distances: dict[str, int] = {}
+    candidate_aids_filter: set[str] | None = None
     if ir.seed_entities:
         ent_ids, asrt_ids, doc_ids, hop_distances = _discover_local_targets(backend, rev=rev, ir=ir)
+        if graph_store is not None:
+            repo_id = str(backend.get_meta().get("repo_id") or "")
+            neighbors = graph_store.query_neighbors(
+                ir.seed_entities,
+                hops=ir.hops,
+                predicates=ir.predicates or None,
+                max_reveal_ordinal=ir.max_reveal_ordinal,
+                scope_id=ir.scope_id,
+                repo_id=repo_id,
+            )
+            if neighbors and ir.mode != QueryMode.CAUSAL_IMPACT:
+                candidate_aids_filter = {
+                    str(item["assertion_id"]) for item in neighbors if item.get("assertion_id")
+                }
         state = project_local_state(
             repo_or_conn,
             entity_ids=sorted(ent_ids),
@@ -736,6 +764,8 @@ def build_closure_bundle(
 
     for aid, rec in state.assertions.items():
         if aid in invalidated_ids:
+            continue
+        if candidate_aids_filter is not None and aid not in candidate_aids_filter:
             continue
         pred = str(rec.get("predicate") or "")
         if predicate_filter and pred not in predicate_filter:
@@ -860,6 +890,7 @@ class QccePipeline:
         max_items: int = 40,
         include_review_flagged: bool = True,
         include_quotes: bool = False,
+        graph_store: GraphProjectionStore | None = None,
     ) -> None:
         """Bind the pipeline to an open ``KvcsRepository`` or SQLite connection.
 
@@ -869,15 +900,22 @@ class QccePipeline:
             max_items: Default maximum evidence items per bundle.
             include_review_flagged: Default flag controlling retention of review-flagged items.
             include_quotes: Default flag controlling whether prompt contexts include quotes.
+            graph_store: Optional default :class:`GraphProjectionStore` for multi-hop
+                neighborhood pre-narrowing/validation.
         """
         if repo_or_conn is None:
             raise ValueError("repo_or_conn must not be None")
+        if graph_store is not None and not isinstance(graph_store, GraphProjectionStore):
+            raise TypeError(
+                f"graph_store must implement GraphProjectionStore, got {type(graph_store)!r}"
+            )
         _require_non_negative_int(max_items, "max_items")
         self.repo_or_conn = repo_or_conn
         self.scope_id = scope_id
         self.max_items = max_items
         self.include_review_flagged = include_review_flagged
         self.include_quotes = include_quotes
+        self.graph_store = graph_store
 
     def run(
         self,
@@ -898,6 +936,7 @@ class QccePipeline:
         max_items: int | None = None,
         include_review_flagged: bool | None = None,
         include_quotes: bool | None = None,
+        graph_store: GraphProjectionStore | None = None,
     ) -> QcceSynthesisResult:
         """Execute rule IR compilation, local closure construction, and optional LLM synthesis.
 
@@ -938,6 +977,7 @@ class QccePipeline:
             else self.include_review_flagged
         )
         eff_include_quotes = include_quotes if include_quotes is not None else self.include_quotes
+        eff_graph_store = graph_store if graph_store is not None else self.graph_store
 
         ir = compile_rule_ir(
             question,
@@ -958,6 +998,7 @@ class QccePipeline:
             rev=rev,
             max_items=eff_max_items,
             include_review_flagged=eff_include_review,
+            graph_store=eff_graph_store,
         )
 
         if chat_client is None:
