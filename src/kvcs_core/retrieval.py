@@ -3,10 +3,8 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
-import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -16,6 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 from kvcs_core.ids import document_version_key
 from kvcs_core.models import CommitRecord, OpKind
 from kvcs_core.projector import ProjectedState
+from kvcs_core.storage import LedgerBackend, _as_backend
 from kvcs_core.views import ProjectedStateView, project_view
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
@@ -581,15 +580,16 @@ class InMemoryLexicalRetriever:
         )
 
 
-def _as_conn_optional(repo_or_conn: Any | None) -> sqlite3.Connection | None:
+def _as_backend_optional(repo_or_conn: Any | None) -> LedgerBackend | None:
     if repo_or_conn is None:
         return None
-    if isinstance(repo_or_conn, sqlite3.Connection):
-        return repo_or_conn
-    return getattr(repo_or_conn, "conn", None)
+    try:
+        return _as_backend(repo_or_conn)
+    except TypeError:
+        return None
 
 
-def _resolve_view_and_conn(
+def _resolve_view_and_backend(
     repo_or_view: Any | None,
     *,
     default_repo_or_conn: Any | None,
@@ -600,10 +600,10 @@ def _resolve_view_and_conn(
     as_of: str | None,
     scope_id: str | None,
     valid_time_mode: str,
-) -> tuple[ProjectedStateView, sqlite3.Connection | None]:
+) -> tuple[ProjectedStateView, LedgerBackend | None]:
     if view_override is not None:
-        conn = _as_conn_optional(repo_or_view) or _as_conn_optional(default_repo_or_conn)
-        return view_override, conn
+        backend = _as_backend_optional(repo_or_view) or _as_backend_optional(default_repo_or_conn)
+        return view_override, backend
 
     source = repo_or_view if repo_or_view is not None else default_repo_or_conn
     if source is None:
@@ -611,11 +611,11 @@ def _resolve_view_and_conn(
             "HorizonFilteredRetriever requires a repository, connection, or ProjectedStateView"
         )
     if isinstance(source, ProjectedStateView):
-        return source, _as_conn_optional(default_repo_or_conn)
+        return source, _as_backend_optional(default_repo_or_conn)
     if isinstance(source, ProjectedState):
         return (
             ProjectedStateView.from_projected_state(source),
-            _as_conn_optional(default_repo_or_conn),
+            _as_backend_optional(default_repo_or_conn),
         )
 
     view = project_view(
@@ -627,7 +627,7 @@ def _resolve_view_and_conn(
         valid_time_mode=valid_time_mode,
         scope_filter=scope_id,
     )
-    return view, _as_conn_optional(source)
+    return view, _as_backend_optional(source)
 
 
 def _version_visible_at(dv: Any, as_of: str | None) -> bool:
@@ -680,25 +680,17 @@ class HorizonFilteredRetriever:
 
     def _lookup_op_row(
         self,
-        conn: sqlite3.Connection | None,
+        backend: LedgerBackend | None,
         op_id: str | None,
-    ) -> sqlite3.Row | None:
-        if conn is None or not op_id:
+    ) -> dict[str, Any] | None:
+        if backend is None or not op_id:
             return None
-        row = conn.execute(
-            "SELECT op_id, commit_id, op_kind, scope_id, target_id, payload_json, evidence_json "
-            "FROM commit_ops WHERE op_id = ?",
-            (op_id,),
-        ).fetchone()
+        row = backend.get_op(op_id)
         if row is not None:
             return row
         if "::rep" in op_id:
             parent_op_id = op_id.split("::rep", 1)[0]
-            return conn.execute(
-                "SELECT op_id, commit_id, op_kind, scope_id, target_id, "
-                "payload_json, evidence_json FROM commit_ops WHERE op_id = ?",
-                (parent_op_id,),
-            ).fetchone()
+            return backend.get_op(parent_op_id)
         return None
 
     def _is_op_visible(
@@ -706,20 +698,20 @@ class HorizonFilteredRetriever:
         cand: SeedCandidate,
         *,
         view: ProjectedStateView,
-        conn: sqlite3.Connection | None,
+        backend: LedgerBackend | None,
         eff_max_char_end: int | None,
         eff_as_of: str | None,
     ) -> tuple[bool, tuple[str, ...]]:
-        """Verify candidate operation provenance against *view* when ``conn`` is available."""
-        op_row = self._lookup_op_row(conn, cand.op_id)
+        """Verify candidate operation provenance against *view* when ``backend`` is available."""
+        op_row = self._lookup_op_row(backend, cand.op_id)
         if op_row is None:
             if eff_max_char_end is not None and cand.reveal_char_end is None:
                 return False, ()
             return True, ()
 
         op_kind = str(op_row["op_kind"])
-        payload = json.loads(str(op_row["payload_json"]))
-        evidence = json.loads(str(op_row["evidence_json"]))
+        payload = dict(op_row["payload"])
+        evidence = dict(op_row["evidence"])
 
         # Resolve replacement payload when candidate came from a CORRECT_COMMIT op.
         if op_kind == OpKind.CORRECT_COMMIT and cand.op_id and "::rep" in cand.op_id:
@@ -789,7 +781,7 @@ class HorizonFilteredRetriever:
         cand: SeedCandidate,
         *,
         view: ProjectedStateView,
-        conn: sqlite3.Connection | None,
+        backend: LedgerBackend | None,
         allowed_commits: set[str],
         retracted_doc_ids: set[str],
         eff_max_ordinal: int | None,
@@ -834,7 +826,7 @@ class HorizonFilteredRetriever:
         op_ok, bound_entities = self._is_op_visible(
             cand,
             view=view,
-            conn=conn,
+            backend=backend,
             eff_max_char_end=eff_max_char_end,
             eff_as_of=eff_as_of,
         )
@@ -898,7 +890,7 @@ class HorizonFilteredRetriever:
             return ()
 
         norm_as_of = _normalize_optional_as_of(as_of)
-        resolved_view, conn = _resolve_view_and_conn(
+        resolved_view, backend = _resolve_view_and_backend(
             repo_or_view,
             default_repo_or_conn=self.repo_or_conn,
             view_override=view,
@@ -932,7 +924,7 @@ class HorizonFilteredRetriever:
             safe_cand = self._filter_candidate(
                 cand,
                 view=resolved_view,
-                conn=conn,
+                backend=backend,
                 allowed_commits=allowed_commits,
                 retracted_doc_ids=retracted_doc_ids,
                 eff_max_ordinal=eff_max_ordinal,

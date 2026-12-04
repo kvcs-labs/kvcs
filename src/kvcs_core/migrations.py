@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from kvcs_core.schema import KVCS_SCHEMA_VERSION, open_kvcs_db
+from kvcs_core.storage import LedgerBackend, _as_backend
 
 _V030_TO_V040_OBJECTS: tuple[tuple[str, str, str], ...] = (
     (
@@ -215,19 +216,12 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
 )
 
 
-def _as_conn(conn_or_repo: Any) -> sqlite3.Connection:
-    if isinstance(conn_or_repo, sqlite3.Connection):
-        return conn_or_repo
-    if hasattr(conn_or_repo, "conn") and isinstance(conn_or_repo.conn, sqlite3.Connection):
-        return conn_or_repo.conn
-    raise TypeError(f"Expected sqlite3.Connection or KvcsRepository, got {type(conn_or_repo)!r}")
-
-
 def current_schema_version(conn_or_repo: Any) -> str:
     """Read the recorded ``schema_version`` from ``repo_meta``.
 
     Args:
-        conn_or_repo: Open :class:`sqlite3.Connection` or ``KvcsRepository``.
+        conn_or_repo: Open :class:`sqlite3.Connection`, :class:`LedgerBackend`,
+            or ``KvcsRepository``.
 
     Returns:
         The ``schema_version`` string stored in ``repo_meta``.
@@ -235,14 +229,15 @@ def current_schema_version(conn_or_repo: Any) -> str:
     Raises:
         SchemaMigrationError: If ``repo_meta`` is absent or ``schema_version`` is missing.
     """
-    conn = _as_conn(conn_or_repo)
+    backend: LedgerBackend = _as_backend(conn_or_repo)
     try:
-        row = conn.execute("SELECT value FROM repo_meta WHERE key = 'schema_version'").fetchone()
+        meta = backend.get_meta()
     except sqlite3.OperationalError as exc:
         raise SchemaMigrationError(f"Database is missing KVCS 'repo_meta' table: {exc}") from exc
-    if row is None or not str(row[0]).strip():
+    version = str(meta.get("schema_version", "")).strip()
+    if not version:
         raise SchemaMigrationError("KVCS repository metadata is missing 'schema_version'")
-    return str(row[0])
+    return version
 
 
 def _plan_migration_steps(start_version: str, target_version: str) -> list[MigrationStep]:
@@ -348,13 +343,15 @@ def migrate_repository(
             than :data:`KVCS_SCHEMA_VERSION`.
     """
     owns_conn = isinstance(repo_or_path, (Path, str))
+    raw_opened_conn: sqlite3.Connection | None = None
     if owns_conn:
-        conn = open_kvcs_db(repo_or_path, busy_timeout_ms=busy_timeout_ms)
+        raw_opened_conn = open_kvcs_db(repo_or_path, busy_timeout_ms=busy_timeout_ms)
+        backend = _as_backend(raw_opened_conn)
     else:
-        conn = _as_conn(repo_or_path)
+        backend = _as_backend(repo_or_path)
 
     try:
-        start_version = current_schema_version(conn)
+        start_version = current_schema_version(backend)
         if start_version == KVCS_SCHEMA_VERSION:
             return MigrationReport(
                 from_version=start_version,
@@ -363,6 +360,13 @@ def migrate_repository(
                 changed=False,
                 dry_run=dry_run,
                 created_objects=(),
+            )
+
+        conn = getattr(backend, "conn", None)
+        if not isinstance(conn, sqlite3.Connection):
+            raise SchemaMigrationError(
+                f"Schema migration from {start_version!r} is not supported on backend "
+                f"{backend.backend_kind!r}"
             )
 
         plan = _plan_migration_steps(start_version, KVCS_SCHEMA_VERSION)
@@ -396,8 +400,8 @@ def migrate_repository(
             created_objects=tuple(missing_objects),
         )
     finally:
-        if owns_conn:
-            conn.close()
+        if owns_conn and raw_opened_conn is not None:
+            raw_opened_conn.close()
 
 
 __all__ = [

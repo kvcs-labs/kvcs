@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -24,6 +23,7 @@ from kvcs_core.profile import (
     validate_profile_compatibility,
 )
 from kvcs_core.schema import KVCS_SCHEMA_VERSION
+from kvcs_core.storage import LedgerBackend, _as_backend
 
 _PROJECTION_CACHE_LOCK = threading.Lock()
 _PROJECTION_CACHE: OrderedDict[tuple[Any, ...], tuple[ProjectedState, int]] = OrderedDict()
@@ -247,73 +247,14 @@ class ProjectedState:
         return sha256_hex(canonical_json(self.to_canonical_dict()))
 
 
-def resolve_revision(conn: sqlite3.Connection, rev: str) -> str:
+def resolve_revision(conn_or_backend: Any, rev: str) -> str:
     """Resolve a ref name, branch short name, tag short name, or commit ID to a commit_id."""
-    candidates = (
-        rev,
-        f"refs/heads/{rev}",
-        f"refs/tags/{rev}",
-    )
-    for ref_name in candidates:
-        row = conn.execute("SELECT commit_id FROM refs WHERE ref_name = ?", (ref_name,)).fetchone()
-        if row is not None:
-            return str(row["commit_id"])
-    row = conn.execute("SELECT commit_id FROM commits WHERE commit_id = ?", (rev,)).fetchone()
-    if row is not None:
-        return str(row["commit_id"])
-    raise ValueError(f"Unknown KVCS revision or ref: {rev}")
+    return _as_backend(conn_or_backend).resolve_revision(rev)
 
 
-def collect_ancestor_chain(conn: sqlite3.Connection, tip_commit_id: str) -> list[sqlite3.Row]:
+def collect_ancestor_chain(conn_or_backend: Any, tip_commit_id: str) -> list[dict[str, Any]]:
     """Return ancestor commits from root to *tip_commit_id* in deterministic topological order."""
-    visited: set[str] = set()
-    parents_map: dict[str, list[str]] = {}
-    commits_map: dict[str, sqlite3.Row] = {}
-    stack = [tip_commit_id]
-    while stack:
-        cid = stack.pop()
-        if cid in visited:
-            continue
-        visited.add(cid)
-        crow = conn.execute("SELECT * FROM commits WHERE commit_id = ?", (cid,)).fetchone()
-        if crow is None:
-            raise ValueError(f"Missing commit in DAG: {cid}")
-        commits_map[cid] = crow
-        prows = conn.execute(
-            "SELECT parent_id FROM commit_parents WHERE commit_id = ? ORDER BY parent_order ASC",
-            (cid,),
-        ).fetchall()
-        plist = [str(r["parent_id"]) for r in prows]
-        parents_map[cid] = plist
-        for pid in plist:
-            if pid not in visited:
-                stack.append(pid)
-
-    depth_cache: dict[str, int] = {}
-
-    def _depth(cid: str) -> int:
-        if cid in depth_cache:
-            return depth_cache[cid]
-        plist = parents_map.get(cid, [])
-        d = 0 if not plist else 1 + max(_depth(p) for p in plist)
-        depth_cache[cid] = d
-        return d
-
-    ordered = sorted(
-        commits_map.values(),
-        key=lambda r: (
-            _depth(str(r["commit_id"])),
-            int(r["reveal_ordinal"]),
-            str(r["commit_id"]),
-        ),
-    )
-    return ordered
-
-
-def _as_conn(repo_or_conn: Any) -> sqlite3.Connection:
-    if isinstance(repo_or_conn, sqlite3.Connection):
-        return repo_or_conn
-    return repo_or_conn.conn
+    return _as_backend(conn_or_backend).collect_ancestor_chain(tip_commit_id)
 
 
 def _recompute_clusters(state: ProjectedState) -> None:
@@ -347,7 +288,7 @@ def _apply_op(
     state: ProjectedState,
     *,
     profile: Profile,
-    conn: sqlite3.Connection | None = None,
+    backend: LedgerBackend | None = None,
     op_id: str,
     op_kind: str,
     scope_id: str,
@@ -622,30 +563,22 @@ def _apply_op(
         source_op_id = str(payload["source_op_id"])
         target_scope = str(payload["target_scope_id"])
         src_record = op_index.get(source_op_id)
-        if src_record is None and conn is not None:
-            row = conn.execute(
-                """
-                SELECT o.*, c.reveal_ordinal
-                FROM commit_ops o
-                JOIN commits c ON o.commit_id = c.commit_id
-                WHERE o.op_id = ?
-                """,
-                (source_op_id,),
-            ).fetchone()
-            if row is not None and (
-                state.max_reveal_ordinal is None
-                or int(row["reveal_ordinal"]) <= state.max_reveal_ordinal
-            ):
-                src_record = {
-                    "op_id": str(row["op_id"]),
-                    "op_kind": str(row["op_kind"]),
-                    "scope_id": str(row["scope_id"]),
-                    "target_id": str(row["target_id"]),
-                    "payload": json.loads(str(row["payload_json"])),
-                    "evidence": json.loads(str(row["evidence_json"])),
-                    "commit_id": str(row["commit_id"]),
-                    "reveal_ordinal": int(row["reveal_ordinal"]),
-                }
+        if src_record is None and backend is not None:
+            op_dict = backend.get_op(source_op_id)
+            if op_dict is not None:
+                c_dict = backend.get_commit_dict(str(op_dict["commit_id"]))
+                src_ord = int(c_dict["reveal_ordinal"]) if c_dict is not None else 0
+                if state.max_reveal_ordinal is None or src_ord <= state.max_reveal_ordinal:
+                    src_record = {
+                        "op_id": str(op_dict["op_id"]),
+                        "op_kind": str(op_dict["op_kind"]),
+                        "scope_id": str(op_dict["scope_id"]),
+                        "target_id": str(op_dict["target_id"]),
+                        "payload": dict(op_dict["payload"]),
+                        "evidence": dict(op_dict["evidence"]),
+                        "commit_id": str(op_dict["commit_id"]),
+                        "reveal_ordinal": src_ord,
+                    }
         if src_record is not None:
             copied_payload = dict(src_record["payload"])
             copied_payload["inherited_from_op_id"] = source_op_id
@@ -658,7 +591,7 @@ def _apply_op(
             _apply_op(
                 state,
                 profile=profile,
-                conn=conn,
+                backend=backend,
                 op_id=f"{op_id}::pick",
                 op_kind=src_record["op_kind"],
                 scope_id=target_scope,
@@ -728,20 +661,17 @@ def _select_documents(state: ProjectedState, policy: Any, as_of: str | None) -> 
     state.documents = selected
 
 
-def _resolve_conn_profile(
-    conn: sqlite3.Connection,
+def _resolve_backend_profile(
+    backend: LedgerBackend,
     *,
     profile: Profile | None = None,
     registry: ProfileRegistry | None = None,
 ) -> Profile:
-    """Resolve the active profile for *conn*, validating stored metadata on lookup."""
+    """Resolve the active profile for *backend*, validating stored metadata on lookup."""
     if profile is not None:
         return profile
     active_registry = registry or DEFAULT_REGISTRY
-    rows = conn.execute(
-        "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
-    ).fetchall()
-    meta_map = {str(r["key"]): str(r["value"]) for r in rows}
+    meta_map = backend.get_meta()
     if "profile_id" in meta_map:
         stored_id = meta_map["profile_id"]
         stored_ver = meta_map.get("profile_version", "")
@@ -753,16 +683,16 @@ def _resolve_conn_profile(
     return resolved
 
 
-def _main_scope_title(conn: sqlite3.Connection) -> str:
+def _main_scope_title(backend: LedgerBackend) -> str:
     """Return the recorded ``scope:main`` label or the neutral ``Main Scope`` default."""
-    row = conn.execute("SELECT label FROM scopes WHERE scope_id = 'scope:main'").fetchone()
-    if row is not None and str(row["label"]):
+    row = backend.get_scope("scope:main")
+    if row is not None and str(row.get("label") or ""):
         return str(row["label"])
     return "Main Scope"
 
 
 def _repo_cache_key(
-    conn: sqlite3.Connection,
+    backend: LedgerBackend,
     *,
     tip_commit_id: str,
     max_reveal_ordinal: int | None,
@@ -773,20 +703,12 @@ def _repo_cache_key(
     profile_id: str,
     profile_version: str,
 ) -> tuple[Any, ...]:
-    meta_row = conn.execute("SELECT value FROM repo_meta WHERE key = 'repo_id'").fetchone()
-    repo_id = str(meta_row["value"]) if meta_row is not None else ""
-    db_rows = conn.execute("PRAGMA database_list").fetchall()
-    db_file = str(db_rows[0]["file"]) if db_rows else ""
-    db_token: Any = db_file if db_file else id(conn)
-    tip_row = conn.execute(
-        "SELECT manifest_hash FROM commits WHERE commit_id = ?", (tip_commit_id,)
-    ).fetchone()
-    tip_manifest = str(tip_row["manifest_hash"]) if tip_row is not None else ""
-    ckpt_row = conn.execute(
-        "SELECT COUNT(*) AS cnt, COALESCE(MAX(commit_id), '') AS last_id "
-        "FROM materialized_checkpoints"
-    ).fetchone()
-    ckpt_sig = (int(ckpt_row["cnt"]), str(ckpt_row["last_id"])) if ckpt_row else (0, "")
+    meta = backend.get_meta()
+    repo_id = meta.get("repo_id", "")
+    db_token = backend.cache_key_id
+    tip_commit = backend.get_commit_dict(tip_commit_id)
+    tip_manifest = str(tip_commit["manifest_hash"]) if tip_commit is not None else ""
+    ckpt_sig = backend.checkpoint_stats()
     return (
         repo_id,
         db_token,
@@ -804,7 +726,7 @@ def _repo_cache_key(
 
 
 def project_state_from_conn(
-    conn: sqlite3.Connection,
+    conn_or_backend: Any,
     *,
     profile: Profile | None = None,
     registry: ProfileRegistry | None = None,
@@ -820,7 +742,7 @@ def project_state_from_conn(
     """Materialize non-destructive KVCS state at *rev* and optional spoiler horizon.
 
     Args:
-        conn: Open SQLite connection.
+        conn_or_backend: Open :class:`LedgerBackend`, ``KvcsRepository``, or SQLite connection.
         profile: Domain profile; when omitted, resolve ``profile_id`` from ``repo_meta``.
         registry: Optional isolated :class:`ProfileRegistry` used when *profile* is
             omitted (defaults to :data:`DEFAULT_REGISTRY`).
@@ -839,17 +761,18 @@ def project_state_from_conn(
     Returns:
         The projected state.
     """
-    profile = _resolve_conn_profile(conn, profile=profile, registry=registry)
+    backend = _as_backend(conn_or_backend)
+    profile = _resolve_backend_profile(backend, profile=profile, registry=registry)
     if as_of is not None:
         try:
             as_of = date.fromisoformat(str(as_of)).isoformat()
         except ValueError as exc:
             raise ValueError("as_of must be an ISO date (YYYY-MM-DD)") from exc
-    tip_commit_id = resolve_revision(conn, rev)
+    tip_commit_id = backend.resolve_revision(rev)
     cache_key: tuple[Any, ...] | None = None
     if use_cache:
         cache_key = _repo_cache_key(
-            conn,
+            backend,
             tip_commit_id=tip_commit_id,
             max_reveal_ordinal=max_reveal_ordinal,
             max_char_end=max_char_end,
@@ -871,7 +794,7 @@ def project_state_from_conn(
                     rev=tip_commit_id,
                     max_reveal_ordinal=max_reveal_ordinal,
                 )
-    chain = collect_ancestor_chain(conn, tip_commit_id)
+    chain = backend.collect_ancestor_chain(tip_commit_id)
     filtered_chain = [
         c
         for c in chain
@@ -882,18 +805,14 @@ def project_state_from_conn(
     superseded_ops: dict[str, str] = {}
     for crow in filtered_chain:
         cid = str(crow["commit_id"])
-        rows = conn.execute(
-            "SELECT op_id, op_kind, payload_json, evidence_json "
-            "FROM commit_ops WHERE commit_id = ? ORDER BY op_order ASC",
-            (cid,),
-        ).fetchall()
-        for row in rows:
-            if str(row["op_kind"]) != OpKind.CORRECT_COMMIT:
+        for op_row in backend.list_commit_ops(commit_id=cid):
+            if str(op_row["op_kind"]) != OpKind.CORRECT_COMMIT:
                 continue
-            ev = json.loads(str(row["evidence_json"]))
-            if max_char_end is not None and int(ev.get("char_end", 0)) > max_char_end:
+            ev = op_row["evidence"]
+            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+            if max_char_end is not None and ev_char_end > max_char_end:
                 continue
-            payload = json.loads(str(row["payload_json"]))
+            payload = op_row["payload"]
             sup_id = payload.get("superseded_op_id")
             if sup_id:
                 superseded_ops[str(sup_id)] = cid
@@ -907,7 +826,7 @@ def project_state_from_conn(
                 "scope_id": "scope:main",
                 "scope_kind": "main",
                 "parent_scope_id": None,
-                "title": _main_scope_title(conn),
+                "title": _main_scope_title(backend),
                 "status": "active",
                 "opened_commit_id": str(chain[0]["commit_id"]) if chain else tip_commit_id,
                 "reveal_ordinal": 0,
@@ -927,13 +846,9 @@ def project_state_from_conn(
         expected_commit_ids = [str(c["commit_id"]) for c in filtered_chain]
         for idx in range(len(filtered_chain) - 1, -1, -1):
             ck_cid = expected_commit_ids[idx]
-            ck_row = conn.execute(
-                "SELECT schema_version, state_blob_zstd FROM materialized_checkpoints "
-                "WHERE commit_id = ?",
-                (ck_cid,),
-            ).fetchone()
+            ck_row = backend.get_checkpoint(ck_cid)
             if ck_row is not None and str(ck_row["schema_version"]) == KVCS_SCHEMA_VERSION:
-                raw_bytes = decompress_checkpoint(bytes(ck_row["state_blob_zstd"]))
+                raw_bytes = decompress_checkpoint(bytes(ck_row["state_blob"]))
                 ckpt_dict = json.loads(raw_bytes.decode("utf-8"))
                 # A merge may interleave an ancestor's past with a sibling's commits.
                 if ckpt_dict.get("applied_commit_ids") != expected_commit_ids[: idx + 1]:
@@ -950,20 +865,17 @@ def project_state_from_conn(
     for crow in filtered_chain[start_idx:]:
         cid = str(crow["commit_id"])
         r_ord = int(crow["reveal_ordinal"])
-        op_rows = conn.execute(
-            "SELECT * FROM commit_ops WHERE commit_id = ? ORDER BY op_order ASC",
-            (cid,),
-        ).fetchall()
-        for row in op_rows:
+        for row in backend.list_commit_ops(commit_id=cid):
             op_id = str(row["op_id"])
             if op_id in superseded_ops:
                 continue
             op_kind = str(row["op_kind"])
             op_scope = str(row["scope_id"])
             target_id = str(row["target_id"])
-            payload = json.loads(str(row["payload_json"]))
-            evidence = json.loads(str(row["evidence_json"]))
-            if max_char_end is not None and int(evidence.get("char_end", 0)) > max_char_end:
+            payload = dict(row["payload"])
+            evidence = dict(row["evidence"])
+            ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
+            if max_char_end is not None and ev_char_end > max_char_end:
                 continue
             if (
                 scope_filter is not None
@@ -977,7 +889,7 @@ def project_state_from_conn(
                     _apply_op(
                         state,
                         profile=profile,
-                        conn=conn,
+                        backend=backend,
                         op_id=rep.get("op_id") or f"{op_id}::rep{idx_rep}",
                         op_kind=rep["op_kind"],
                         scope_id=rep.get("scope_id", op_scope),
@@ -993,7 +905,7 @@ def project_state_from_conn(
             _apply_op(
                 state,
                 profile=profile,
-                conn=conn,
+                backend=backend,
                 op_id=op_id,
                 op_kind=op_kind,
                 scope_id=op_scope,
@@ -1055,9 +967,9 @@ def project_state(
     use_cache: bool = True,
     read_only: bool = False,
 ) -> ProjectedState:
-    """Materialize projected KVCS graph state from a KvcsRepository or connection."""
+    """Materialize projected KVCS graph state from a KvcsRepository, backend, or connection."""
     return project_state_from_conn(
-        _as_conn(repo_or_conn),
+        _as_backend(repo_or_conn),
         profile=getattr(repo_or_conn, "profile", None),
         registry=getattr(repo_or_conn, "registry", None),
         rev=rev,
@@ -1069,10 +981,6 @@ def project_state(
         use_cache=use_cache,
         read_only=read_only,
     )
-
-
-def _placeholders(items: Sequence[str] | set[str]) -> str:
-    return ", ".join("?" for _ in items)
 
 
 def project_local_state(
@@ -1088,14 +996,14 @@ def project_local_state(
     scope_filter: str | None = None,
     registry: ProfileRegistry | None = None,
 ) -> ProjectedState:
-    """Project only requested entities, assertions, and documents via indexed SQL lookups.
+    """Project only requested entities, assertions, and documents via indexed backend lookups.
 
     Avoids full-repository replay (`O(k log N)` indexed scans instead of `O(|V| + |E|)`)
     while guaranteeing exact field parity with ``project_state`` for the requested targets.
     """
-    conn = _as_conn(repo_or_conn)
-    profile = _resolve_conn_profile(
-        conn,
+    backend = _as_backend(repo_or_conn)
+    profile = _resolve_backend_profile(
+        backend,
         profile=getattr(repo_or_conn, "profile", None),
         registry=registry or getattr(repo_or_conn, "registry", None),
     )
@@ -1105,8 +1013,8 @@ def project_local_state(
         except ValueError as exc:
             raise ValueError("as_of must be an ISO date (YYYY-MM-DD)") from exc
 
-    tip_commit_id = resolve_revision(conn, rev)
-    chain = collect_ancestor_chain(conn, tip_commit_id)
+    tip_commit_id = backend.resolve_revision(rev)
+    chain = backend.collect_ancestor_chain(tip_commit_id)
     filtered_chain = [
         c
         for c in chain
@@ -1119,28 +1027,25 @@ def project_local_state(
 
     # Fetch CORRECT_COMMIT rows in the active horizon to resolve superseded_ops cleanly.
     superseded_ops: dict[str, str] = {}
-    correct_rows = conn.execute(
-        "SELECT * FROM commit_ops WHERE op_kind = ?", (OpKind.CORRECT_COMMIT,)
-    ).fetchall()
-    relevant_rows: dict[str, sqlite3.Row] = {}
-    for row in correct_rows:
+    relevant_rows: dict[str, dict[str, Any]] = {}
+    for row in backend.list_commit_ops(op_kind=OpKind.CORRECT_COMMIT):
         cid = str(row["commit_id"])
         if cid not in commit_order:
             continue
-        ev = json.loads(str(row["evidence_json"]))
-        if max_char_end is not None and int(ev.get("char_end", 0)) > max_char_end:
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+        if max_char_end is not None and ev_char_end > max_char_end:
             continue
-        payload = json.loads(str(row["payload_json"]))
+        payload = row["payload"]
         sup_id = payload.get("superseded_op_id")
         if sup_id:
             superseded_ops[str(sup_id)] = cid
         relevant_rows[str(row["op_id"])] = row
 
     # Always replay compact scope lifecycle ops so scope metadata matches full projection.
-    for row in conn.execute(
-        f"SELECT * FROM commit_ops WHERE op_kind IN ({_placeholders(['1', '2', '3'])})",
-        (OpKind.OPEN_SCOPE, OpKind.CLOSE_SCOPE, OpKind.CITE_SCOPE),
-    ).fetchall():
+    for row in backend.list_commit_ops(
+        op_kind=(OpKind.OPEN_SCOPE, OpKind.CLOSE_SCOPE, OpKind.CITE_SCOPE)
+    ):
         if str(row["commit_id"]) in commit_order:
             relevant_rows[str(row["op_id"])] = row
 
@@ -1151,35 +1056,24 @@ def project_local_state(
 
     if entity_set:
         # Discover linked identity peers and SPLIT_ENTITY companions + mentions bound to entities.
-        for row in conn.execute(
-            "SELECT * FROM commit_ops WHERE op_kind IN (?, ?)",
-            (OpKind.LINK_IDENTITY, OpKind.SPLIT_ENTITY),
-        ).fetchall():
+        for row in backend.list_commit_ops(op_kind=(OpKind.LINK_IDENTITY, OpKind.SPLIT_ENTITY)):
             cid = str(row["commit_id"])
             if cid not in commit_order:
                 continue
             relevant_rows[str(row["op_id"])] = row
             if str(row["op_kind"]) == OpKind.SPLIT_ENTITY:
-                pl = json.loads(str(row["payload_json"]))
+                pl = row["payload"]
                 src_e = str(pl.get("source_entity_id", ""))
                 new_e = str(pl.get("new_entity_id", ""))
                 if src_e in entity_set or new_e in entity_set:
                     entity_set.update({src_e, new_e})
                     mention_set.update(str(m) for m in pl.get("reassigned_mention_ids", []))
-        ph_e = _placeholders(entity_set)
-        for mb in conn.execute(
-            f"SELECT mention_id FROM mention_bindings WHERE entity_id IN ({ph_e})",
-            tuple(sorted(entity_set)),
-        ).fetchall():
+        for mb in backend.list_mention_bindings(entity_ids=sorted(entity_set)):
             mention_set.add(str(mb["mention_id"]))
-        # Also catch ADD_NAME / BIND_MENTION referencing entity_set via payload if needed.
-        for row in conn.execute(
-            "SELECT * FROM commit_ops WHERE op_kind IN (?, ?)",
-            (OpKind.ADD_NAME, OpKind.ADD_MENTION),
-        ).fetchall():
+        for row in backend.list_commit_ops(op_kind=(OpKind.ADD_NAME, OpKind.ADD_MENTION)):
             if str(row["commit_id"]) not in commit_order:
                 continue
-            pl = json.loads(str(row["payload_json"]))
+            pl = row["payload"]
             eid_val = str(pl.get("entity_id") or "")
             if eid_val in entity_set:
                 relevant_rows[str(row["op_id"])] = row
@@ -1187,34 +1081,25 @@ def project_local_state(
                     mention_set.add(str(pl.get("mention_id") or row["target_id"]))
 
     if doc_set:
-        for row in conn.execute(
-            f"SELECT * FROM commit_ops WHERE op_kind IN ({_placeholders(['1', '2', '3'])})",
-            (OpKind.REGISTER_DOCUMENT, OpKind.RETRACT_DOCUMENT, OpKind.SUPERSEDE_DOCUMENT),
-        ).fetchall():
+        for row in backend.list_commit_ops(
+            op_kind=(OpKind.REGISTER_DOCUMENT, OpKind.RETRACT_DOCUMENT, OpKind.SUPERSEDE_DOCUMENT)
+        ):
             if str(row["commit_id"]) not in commit_order:
                 continue
-            pl = json.loads(str(row["payload_json"]))
+            pl = row["payload"]
             if str(pl.get("doc_id") or row["target_id"]) in doc_set:
                 relevant_rows[str(row["op_id"])] = row
 
     all_targets = entity_set | assertion_set | doc_set | mention_set
     if all_targets:
-        t_list = sorted(all_targets)
-        for chunk_start in range(0, len(t_list), 200):
-            chunk = t_list[chunk_start : chunk_start + 200]
-            ph = _placeholders(chunk)
-            for row in conn.execute(
-                f"SELECT * FROM commit_ops WHERE target_id IN ({ph})", tuple(chunk)
-            ).fetchall():
-                if str(row["commit_id"]) in commit_order:
-                    relevant_rows[str(row["op_id"])] = row
+        for row in backend.list_commit_ops(target_ids=sorted(all_targets)):
+            if str(row["commit_id"]) in commit_order:
+                relevant_rows[str(row["op_id"])] = row
 
     # Handle CHERRY_PICK_OP assertions targeting aid@scope.
     cherry_prefixes = {a.split("@", 1)[0] for a in assertion_set if "@" in a}
     if cherry_prefixes:
-        for row in conn.execute(
-            "SELECT * FROM commit_ops WHERE op_kind = ?", (OpKind.CHERRY_PICK_OP,)
-        ).fetchall():
+        for row in backend.list_commit_ops(op_kind=OpKind.CHERRY_PICK_OP):
             if str(row["commit_id"]) in commit_order:
                 relevant_rows[str(row["op_id"])] = row
 
@@ -1231,7 +1116,7 @@ def project_local_state(
                 "scope_id": "scope:main",
                 "scope_kind": "main",
                 "parent_scope_id": None,
-                "title": _main_scope_title(conn),
+                "title": _main_scope_title(backend),
                 "status": "active",
                 "opened_commit_id": str(chain[0]["commit_id"]) if chain else tip_commit_id,
                 "reveal_ordinal": 0,
@@ -1250,9 +1135,10 @@ def project_local_state(
         op_kind = str(row["op_kind"])
         op_scope = str(row["scope_id"])
         target_id = str(row["target_id"])
-        payload = json.loads(str(row["payload_json"]))
-        evidence = json.loads(str(row["evidence_json"]))
-        if max_char_end is not None and int(evidence.get("char_end", 0)) > max_char_end:
+        payload = dict(row["payload"])
+        evidence = dict(row["evidence"])
+        ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
+        if max_char_end is not None and ev_char_end > max_char_end:
             continue
         if (
             scope_filter is not None
@@ -1265,7 +1151,7 @@ def project_local_state(
                 _apply_op(
                     state,
                     profile=profile,
-                    conn=conn,
+                    backend=backend,
                     op_id=rep.get("op_id") or f"{op_id}::rep{idx_rep}",
                     op_kind=rep["op_kind"],
                     scope_id=rep.get("scope_id", op_scope),
@@ -1280,7 +1166,7 @@ def project_local_state(
         _apply_op(
             state,
             profile=profile,
-            conn=conn,
+            backend=backend,
             op_id=op_id,
             op_kind=op_kind,
             scope_id=op_scope,
@@ -1329,18 +1215,20 @@ def compute_tms_impact_set(
     """
     if policy not in ("tiered", "review_only", "strict"):
         raise ValueError(f"Unsupported TMS policy: {policy}")
-    conn = _as_conn(repo_or_conn)
+    backend = _as_backend(repo_or_conn)
 
     allowed_commits: set[str] | None = None
     resolved_rev: str | None = None
     if rev is not None:
-        resolved_rev = resolve_revision(conn, rev)
-        allowed_commits = {str(c["commit_id"]) for c in collect_ancestor_chain(conn, resolved_rev)}
+        resolved_rev = backend.resolve_revision(rev)
+        allowed_commits = {
+            str(c["commit_id"]) for c in backend.collect_ancestor_chain(resolved_rev)
+        }
 
     visible_at_date: set[str] | None = None
     if as_of is not None:
         proj = project_state_from_conn(
-            conn,
+            backend,
             profile=getattr(repo_or_conn, "profile", None),
             registry=getattr(repo_or_conn, "registry", None),
             rev=rev or "refs/heads/main",
@@ -1360,30 +1248,41 @@ def compute_tms_impact_set(
     traversed_edges: list[dict[str, str]] = []
     seen_edges: set[tuple[str, str, str, str]] = set()
     assertion_tiers: dict[str, dict[str, Any]] = {}
+    op_cache: dict[str, dict[str, Any] | None] = {}
+    commit_cache: dict[str, dict[str, Any] | None] = {}
 
     while queue:
         pkind, pid, path_is_hard, depth, rel_path = queue.pop(0)
-        rows = conn.execute(
-            """
-            SELECT j.justification_id, j.derived_op_id, j.relation,
-                   o.commit_id, o.op_kind, o.target_id, o.scope_id, c.reveal_ordinal
-            FROM justifications j
-            JOIN commit_ops o ON j.derived_op_id = o.op_id
-            JOIN commits c ON o.commit_id = c.commit_id
-            WHERE j.premise_kind = ? AND j.premise_id = ?
-            ORDER BY c.reveal_ordinal ASC, o.op_order ASC
-            """,
-            (pkind, pid),
-        ).fetchall()
-        for row in rows:
-            if allowed_commits is not None and str(row["commit_id"]) not in allowed_commits:
+        jrows = backend.list_justifications(premise_kind=pkind, premise_id=pid)
+        enriched: list[tuple[int, int, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        for jrow in jrows:
+            derived_op_id = str(jrow["derived_op_id"])
+            if derived_op_id not in op_cache:
+                op_cache[derived_op_id] = backend.get_op(derived_op_id)
+            op_dict = op_cache[derived_op_id]
+            if op_dict is None:
                 continue
-            if max_reveal_ordinal is not None and int(row["reveal_ordinal"]) > max_reveal_ordinal:
+            cid = str(op_dict["commit_id"])
+            if cid not in commit_cache:
+                commit_cache[cid] = backend.get_commit_dict(cid)
+            c_dict = commit_cache[cid]
+            if c_dict is None:
                 continue
-            derived_op_id = str(row["derived_op_id"])
-            target_id = str(row["target_id"])
-            op_kind = str(row["op_kind"])
-            relation = str(row["relation"])
+            r_ord = int(c_dict["reveal_ordinal"])
+            op_ord = int(op_dict["op_order"])
+            enriched.append((r_ord, op_ord, jrow, op_dict, c_dict))
+
+        enriched.sort(key=lambda item: (item[0], item[1]))
+        for r_ord, _op_ord, jrow, op_dict, _c_dict in enriched:
+            cid = str(op_dict["commit_id"])
+            if allowed_commits is not None and cid not in allowed_commits:
+                continue
+            if max_reveal_ordinal is not None and r_ord > max_reveal_ordinal:
+                continue
+            derived_op_id = str(jrow["derived_op_id"])
+            target_id = str(op_dict["target_id"])
+            op_kind = str(op_dict["op_kind"])
+            relation = str(jrow["relation"])
 
             if (
                 visible_at_date is not None
@@ -1415,8 +1314,8 @@ def compute_tms_impact_set(
                 "op_id": derived_op_id,
                 "op_kind": op_kind,
                 "target_id": target_id,
-                "scope_id": str(row["scope_id"]),
-                "reveal_ordinal": int(row["reveal_ordinal"]),
+                "scope_id": str(op_dict["scope_id"]),
+                "reveal_ordinal": r_ord,
             }
             if op_kind in (OpKind.ADD_ASSERTION, OpKind.TRANSITION_ASSERTION):
                 severity = "INVALIDATED" if edge_hard else "NEEDS_REVIEW"

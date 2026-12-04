@@ -3,17 +3,18 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from kvcs_core.backends.sqlite import SqliteLedgerBackend
 from kvcs_core.compression import compress_checkpoint
 from kvcs_core.ids import canonical_json, document_version_key, new_ulid, sha256_hex
 from kvcs_core.migrations import (
     SchemaMigrationError,
+    current_schema_version,
     migrate_repository,
     needs_migration,
 )
@@ -38,12 +39,18 @@ from kvcs_core.profile import (
     validate_profile_compatibility,
 )
 from kvcs_core.projector import (
-    collect_ancestor_chain,
     project_state_from_conn,
-    resolve_revision,
 )
 from kvcs_core.retrieval import extract_indexable_records
 from kvcs_core.schema import KVCS_SCHEMA_VERSION, SCHEMA_SQL, open_kvcs_db
+from kvcs_core.storage import (
+    BlobStore,
+    CommitConflictError,
+    CommitEvent,
+    CommitHook,
+    LedgerBackend,
+    compute_manifest_hash,
+)
 
 VALID_CLOSE_STATUSES: frozenset[str] = frozenset(
     {ScopeStatus.POPPED, ScopeStatus.REFUTED, ScopeStatus.OPEN, ScopeStatus.MERGED}
@@ -87,70 +94,6 @@ def _coerce_op(raw: GraphOp | dict[str, Any]) -> GraphOp:
     )
 
 
-def compute_manifest_hash(
-    *,
-    repo_id: str,
-    branch_name: str,
-    primary_scope_id: str,
-    reveal_ordinal: int,
-    reveal_char_end: int | None,
-    stage: str,
-    parent_ids: Sequence[str],
-    ops: Sequence[dict[str, Any]],
-) -> str:
-    """Compute canonical manifest SHA-256 over commit lineage and ordered operations."""
-    canonical_ops = [
-        {
-            "op_id": str(op["op_id"]),
-            "op_kind": str(op["op_kind"]),
-            "scope_id": str(op["scope_id"]),
-            "target_id": str(op["target_id"]),
-            "payload": op["payload"],
-            "evidence": op.get("evidence", {}),
-        }
-        for op in ops
-    ]
-    manifest = {
-        "repo_id": repo_id,
-        "branch_name": branch_name,
-        "primary_scope_id": primary_scope_id,
-        "reveal_ordinal": reveal_ordinal,
-        "reveal_char_end": reveal_char_end,
-        "stage": stage,
-        "parent_ids": list(parent_ids),
-        "ops": canonical_ops,
-    }
-    return sha256_hex(canonical_json(manifest))
-
-
-class CommitConflictError(RuntimeError):
-    """Raised when a CAS commit detects that the target branch head moved concurrently."""
-
-    def __init__(
-        self,
-        branch_name: str,
-        expected_parent_commit_id: str | None,
-        actual_head_commit_id: str | None,
-        message: str | None = None,
-    ) -> None:
-        """Initialize a commit conflict exception with branch and revision details.
-
-        Args:
-            branch_name: Target branch name for the attempted commit.
-            expected_parent_commit_id: Expected parent commit ID supplied by caller.
-            actual_head_commit_id: Current head commit ID recorded on the branch.
-            message: Optional human-readable error message override.
-        """
-        self.branch_name = branch_name
-        self.expected_parent_commit_id = expected_parent_commit_id
-        self.actual_head_commit_id = actual_head_commit_id
-        detail = message or (
-            f"Commit conflict on branch {branch_name!r}: expected parent "
-            f"{expected_parent_commit_id!r}, actual head {actual_head_commit_id!r}"
-        )
-        super().__init__(detail)
-
-
 @runtime_checkable
 class ContentPurgeHook(Protocol):
     """Callback invoked when a document retraction removes external content."""
@@ -168,42 +111,281 @@ class ContentPurgeHook(Protocol):
 
 
 class KvcsRepository:
-    """Durable SQLite event-sourced repository for KVCS graph construction (ADR-044)."""
+    """Durable event-sourced repository for KVCS graph construction over a LedgerBackend."""
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
-        db_path: Path | str,
+        conn_or_backend: sqlite3.Connection | LedgerBackend,
+        db_path: Path | str = ":memory:",
         *,
         profile: Profile | None = None,
         registry: ProfileRegistry | None = None,
+        blob_store: BlobStore | None = None,
+        commit_hooks: Sequence[CommitHook] = (),
     ) -> None:
         """Initialize an open repository wrapper.
 
         Args:
-            conn: Open SQLite connection.
+            conn_or_backend: Open SQLite connection or :class:`LedgerBackend` instance.
             db_path: Path to the SQLite file or ``":memory:"``.
             profile: Active domain profile contract (defaults to :data:`GENERIC_PROFILE`).
             registry: Isolated :class:`ProfileRegistry` bound to this repository instance
                 (defaults to :data:`DEFAULT_REGISTRY`).
+            blob_store: Optional :class:`BlobStore` attached to the repository.
+            commit_hooks: Optional sequence of :class:`CommitHook` listeners.
         """
-        self.conn = conn
-        self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
+        if isinstance(conn_or_backend, sqlite3.Connection):
+            self._backend: LedgerBackend = SqliteLedgerBackend(
+                conn_or_backend,
+                db_path=db_path,
+                owns_connection=True,
+            )
+            self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
+        elif isinstance(conn_or_backend, LedgerBackend):
+            self._backend = conn_or_backend
+            backend_path = getattr(conn_or_backend, "db_path", db_path)
+            self.db_path = (
+                Path(backend_path) if str(backend_path) != ":memory:" else Path(":memory:")
+            )
+        else:
+            raise TypeError(
+                f"Expected sqlite3.Connection or LedgerBackend, got {type(conn_or_backend)!r}"
+            )
         self.profile = profile or GENERIC_PROFILE
         self.registry = registry or DEFAULT_REGISTRY
+        self._blob_store: BlobStore | None = blob_store
+        self._commit_hooks: list[CommitHook] = []
+        for hook in commit_hooks:
+            self.register_commit_hook(hook)
         self._purge_hooks: list[ContentPurgeHook | Callable[..., Any]] = []
         self._index_hooks: list[Any] = []
         self._last_commit_index_purges: int = 0
 
+    @property
+    def backend(self) -> LedgerBackend:
+        """Return the active :class:`LedgerBackend` storage port."""
+        return self._backend
+
+    @property
+    def blob_store(self) -> BlobStore | None:
+        """Return the optional :class:`BlobStore` attached to this repository."""
+        return self._blob_store
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Return the underlying SQLite connection for SQLite-backed repositories.
+
+        Raises:
+            RuntimeError: If the repository uses a non-SQLite :class:`LedgerBackend`.
+        """
+        raw_conn = getattr(self._backend, "conn", None)
+        if isinstance(raw_conn, sqlite3.Connection):
+            return raw_conn
+        raise RuntimeError(
+            f"Repository backend {self._backend.backend_kind!r} does not expose a "
+            "sqlite3.Connection; use repo.backend instead."
+        )
+
+    def register_commit_hook(self, hook: CommitHook) -> None:
+        """Register a :class:`CommitHook` notified on sealed commits and CAS conflicts.
+
+        Args:
+            hook: Object implementing ``on_commit(event)`` and ``on_conflict(...)``.
+
+        Raises:
+            ValueError: If *hook* is ``None``.
+            TypeError: If *hook* does not satisfy the :class:`CommitHook` protocol.
+        """
+        if hook is None:
+            raise ValueError("hook must not be None")
+        if not isinstance(hook, CommitHook):
+            raise TypeError(f"hook must implement CommitHook, got {type(hook)!r}")
+        self._commit_hooks.append(hook)
+
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
-        self.conn.close()
+        """Close the underlying storage backend."""
+        self._backend.close()
 
     def __enter__(self) -> KvcsRepository:
         return self
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    @classmethod
+    def from_backend(
+        cls,
+        backend: LedgerBackend,
+        *,
+        profile: Profile | None = None,
+        registry: ProfileRegistry | None = None,
+        allow_version_upgrade: bool = False,
+        blob_store: BlobStore | None = None,
+        commit_hooks: Sequence[CommitHook] = (),
+    ) -> KvcsRepository:
+        """Attach a :class:`KvcsRepository` to an initialized :class:`LedgerBackend`.
+
+        Args:
+            backend: Already-initialized :class:`LedgerBackend`.
+            profile: Optional explicit profile contract validated against stored metadata.
+            registry: Optional :class:`ProfileRegistry` used when *profile* is omitted.
+            allow_version_upgrade: Allow reopening a matching ``profile_id`` with a newer
+                ``profile_version`` and update stored metadata if supported.
+            blob_store: Optional :class:`BlobStore` attached to the repository.
+            commit_hooks: Optional sequence of :class:`CommitHook` listeners.
+
+        Returns:
+            An open :class:`KvcsRepository`.
+
+        Raises:
+            SchemaMigrationError: If schema metadata is missing or incompatible.
+            ProfileMismatchError: If stored profile metadata is incompatible.
+            ValueError: If stored ``profile_id`` is not registered.
+        """
+        active_registry = registry or DEFAULT_REGISTRY
+        schema_ver = current_schema_version(backend)
+        if schema_ver != KVCS_SCHEMA_VERSION and needs_migration(backend):
+            raise SchemaMigrationError(
+                "Repository schema requires migration; pass auto_migrate=True or "
+                "invoke migrate_repository() first."
+            )
+
+        meta_map = backend.get_meta()
+        if "profile_id" in meta_map:
+            stored_id = meta_map["profile_id"]
+            stored_ver = meta_map.get("profile_version", "")
+        else:
+            stored_id = GENERIC_PROFILE.profile_id
+            stored_ver = meta_map.get("profile_version", GENERIC_PROFILE.profile_version)
+
+        if profile is None:
+            profile = active_registry.get(
+                stored_id,
+                expected_version=None if allow_version_upgrade else (stored_ver or None),
+            )
+
+        validate_profile_compatibility(
+            stored_id,
+            stored_ver,
+            profile,
+            allow_version_upgrade=allow_version_upgrade,
+        )
+
+        if allow_version_upgrade and stored_ver != profile.profile_version:
+            set_meta = getattr(backend, "set_meta", None)
+            if callable(set_meta):
+                set_meta("profile_version", profile.profile_version)
+
+        return cls(
+            backend,
+            db_path=getattr(backend, "db_path", ":memory:"),
+            profile=profile,
+            registry=active_registry,
+            blob_store=blob_store,
+            commit_hooks=commit_hooks,
+        )
+
+    @classmethod
+    def init_backend(
+        cls,
+        backend: LedgerBackend,
+        *,
+        work_id: str,
+        edition_key: str,
+        body_winnow_fingerprint: str = "",
+        profile: Profile | None = None,
+        registry: ProfileRegistry | None = None,
+        register_in_registry: bool = False,
+        default_scope_label: str = "Main Scope",
+        blob_store: BlobStore | None = None,
+        commit_hooks: Sequence[CommitHook] = (),
+    ) -> KvcsRepository:
+        """Initialize an empty :class:`LedgerBackend` with metadata and root commit ``c0``.
+
+        Args:
+            backend: Uninitialized :class:`LedgerBackend`.
+            work_id: Stable logical work identifier.
+            edition_key: Primary source or edition identifier.
+            body_winnow_fingerprint: Optional content fingerprint recorded in metadata.
+            profile: Domain profile contract (defaults to :data:`GENERIC_PROFILE`).
+            registry: Optional :class:`ProfileRegistry` bound to the repository instance.
+            register_in_registry: When ``True``, register *profile* into *registry*.
+            default_scope_label: Display label for the root ``scope:main`` scope.
+            blob_store: Optional :class:`BlobStore` attached to the repository.
+            commit_hooks: Optional sequence of :class:`CommitHook` listeners.
+
+        Returns:
+            A newly initialized :class:`KvcsRepository`.
+        """
+        if not work_id or not edition_key:
+            raise ValueError("work_id and edition_key must be non-empty")
+        active_registry = registry or DEFAULT_REGISTRY
+        profile = profile or GENERIC_PROFILE
+        if register_in_registry:
+            active_registry.register(profile)
+
+        existing_meta = backend.get_meta()
+        if "repo_id" in existing_meta:
+            raise ValueError("KVCS repository already initialized")
+
+        repo_id = f"repo_{sha256_hex(work_id)[:16]}"
+        root_commit_id = new_ulid()
+        now = _utc_now_iso()
+        manifest_hash = compute_manifest_hash(
+            repo_id=repo_id,
+            branch_name="main",
+            primary_scope_id="scope:main",
+            reveal_ordinal=0,
+            reveal_char_end=0,
+            stage=str(CommitStage.L0_ROUTE),
+            parent_ids=(),
+            ops=(),
+        )
+        backend.init_repository_state(
+            meta={
+                "repo_id": repo_id,
+                "work_id": work_id,
+                "edition_key": edition_key,
+                "body_winnow_fingerprint": body_winnow_fingerprint,
+                "schema_version": KVCS_SCHEMA_VERSION,
+                "profile_id": profile.profile_id,
+                "profile_version": profile.profile_version,
+            },
+            root_commit={
+                "commit_id": root_commit_id,
+                "repo_id": repo_id,
+                "branch_name": "main",
+                "primary_scope_id": "scope:main",
+                "reveal_ordinal": 0,
+                "reveal_char_end": 0,
+                "stage": str(CommitStage.L0_ROUTE),
+                "author_kind": str(AuthorKind.DETERMINISTIC),
+                "author_id": "kvcs-init",
+                "message": f"init {work_id}",
+                "manifest_hash": manifest_hash,
+                "created_at": now,
+            },
+            default_scope={
+                "scope_id": "scope:main",
+                "scope_kind": "main",
+                "parent_scope_id": None,
+                "opened_commit_id": root_commit_id,
+                "status": "active",
+                "label": default_scope_label,
+            },
+            initial_refs=(
+                ("refs/heads/main", "branch", root_commit_id),
+                ("HEAD", "head", root_commit_id),
+            ),
+        )
+        return cls(
+            backend,
+            db_path=getattr(backend, "db_path", ":memory:"),
+            profile=profile,
+            registry=active_registry,
+            blob_store=blob_store,
+            commit_hooks=commit_hooks,
+        )
 
     @classmethod
     def open(
@@ -216,34 +398,9 @@ class KvcsRepository:
         auto_migrate: bool = False,
         busy_timeout_ms: int = 5000,
     ) -> KvcsRepository:
-        """Open an existing KVCS SQLite database with fail-closed profile and schema checks.
-
-        Args:
-            db_path: Path to the SQLite database file.
-            profile: Optional explicit profile contract. Even when supplied, it is
-                validated against the ``profile_id`` and ``profile_version`` recorded in
-                ``repo_meta``.
-            registry: Optional :class:`ProfileRegistry` used to resolve ``profile_id``
-                when *profile* is omitted (defaults to :data:`DEFAULT_REGISTRY`).
-            allow_version_upgrade: When ``True``, allow reopening a repository whose
-                ``profile_id`` matches with a different ``profile_version``, updating
-                ``repo_meta['profile_version']`` safely.
-            auto_migrate: When ``True``, automatically run pending idempotent schema
-                migrations up to :data:`KVCS_SCHEMA_VERSION`.
-            busy_timeout_ms: SQLite ``PRAGMA busy_timeout`` in milliseconds.
-
-        Returns:
-            An open :class:`KvcsRepository`.
-
-        Raises:
-            SchemaMigrationError: If the repository schema version is unsupported or
-                requires migration while ``auto_migrate=False``.
-            ProfileMismatchError: If the stored ``profile_id`` or ``profile_version``
-                is incompatible with the resolved or supplied profile.
-            ValueError: If the stored ``profile_id`` is not registered in the registry.
-        """
-        active_registry = registry or DEFAULT_REGISTRY
+        """Open an existing KVCS SQLite database with fail-closed profile and schema checks."""
         conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
+        backend = SqliteLedgerBackend(conn, db_path=db_path, owns_connection=True)
         try:
             if auto_migrate:
                 migrate_repository(conn, dry_run=False)
@@ -252,42 +409,15 @@ class KvcsRepository:
                     "Repository schema requires migration; pass auto_migrate=True or "
                     "invoke migrate_repository() first."
                 )
-
-            meta_rows = conn.execute(
-                "SELECT key, value FROM repo_meta WHERE key IN ('profile_id', 'profile_version')"
-            ).fetchall()
-            meta_map = {str(r["key"]): str(r["value"]) for r in meta_rows}
-            if "profile_id" in meta_map:
-                stored_id = meta_map["profile_id"]
-                stored_ver = meta_map.get("profile_version", "")
-            else:
-                stored_id = GENERIC_PROFILE.profile_id
-                stored_ver = meta_map.get("profile_version", GENERIC_PROFILE.profile_version)
-
-            if profile is None:
-                profile = active_registry.get(
-                    stored_id,
-                    expected_version=None if allow_version_upgrade else (stored_ver or None),
-                )
-
-            validate_profile_compatibility(
-                stored_id,
-                stored_ver,
-                profile,
+            return cls.from_backend(
+                backend,
+                profile=profile,
+                registry=registry,
                 allow_version_upgrade=allow_version_upgrade,
             )
-
-            if allow_version_upgrade and stored_ver != profile.profile_version:
-                with conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO repo_meta(key, value) "
-                        "VALUES ('profile_version', ?)",
-                        (profile.profile_version,),
-                    )
         except Exception:
-            conn.close()
+            backend.close()
             raise
-        return cls(conn, db_path, profile=profile, registry=active_registry)
 
     @classmethod
     def init(
@@ -303,170 +433,52 @@ class KvcsRepository:
         default_scope_label: str = "Main Scope",
         busy_timeout_ms: int = 5000,
     ) -> KvcsRepository:
-        """Create and initialize a fresh KVCS SQLite repository with root commit ``c0``.
-
-        Args:
-            db_path: Destination SQLite database path or ``":memory:"``.
-            work_id: Stable logical work identifier.
-            edition_key: Primary source or edition identifier.
-            body_winnow_fingerprint: Optional content fingerprint recorded in metadata.
-            profile: Domain profile contract (defaults to :data:`GENERIC_PROFILE`).
-            registry: Optional :class:`ProfileRegistry` bound to the repository instance.
-            register_in_registry: When ``True``, register *profile* into *registry* (or
-                :data:`DEFAULT_REGISTRY` if *registry* is omitted) without polluting other
-                registries.
-            default_scope_label: Display label for the root ``scope:main`` scope.
-            busy_timeout_ms: SQLite ``PRAGMA busy_timeout`` in milliseconds.
-
-        Returns:
-            A newly initialized :class:`KvcsRepository`.
-        """
-        if not work_id or not edition_key:
-            raise ValueError("work_id and edition_key must be non-empty")
-        active_registry = registry or DEFAULT_REGISTRY
-        profile = profile or GENERIC_PROFILE
-        if register_in_registry:
-            active_registry.register(profile)
+        """Create and initialize a fresh KVCS SQLite repository with root commit ``c0``."""
         conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
         conn.executescript(SCHEMA_SQL)
-        repo = cls(conn, db_path, profile=profile, registry=active_registry)
-        existing = conn.execute("SELECT key FROM repo_meta WHERE key = 'repo_id'").fetchone()
-        if existing is not None:
-            conn.close()
-            raise ValueError(f"KVCS repository already initialized at {db_path}")
-
-        repo_id = f"repo_{sha256_hex(work_id)[:16]}"
-        root_commit_id = new_ulid()
-        now = _utc_now_iso()
-        manifest_hash = compute_manifest_hash(
-            repo_id=repo_id,
-            branch_name="main",
-            primary_scope_id="scope:main",
-            reveal_ordinal=0,
-            reveal_char_end=0,
-            stage=str(CommitStage.L0_ROUTE),
-            parent_ids=(),
-            ops=(),
-        )
-        with conn:
-            conn.executemany(
-                "INSERT INTO repo_meta(key, value) VALUES (?, ?)",
-                [
-                    ("repo_id", repo_id),
-                    ("work_id", work_id),
-                    ("edition_key", edition_key),
-                    ("body_winnow_fingerprint", body_winnow_fingerprint),
-                    ("schema_version", KVCS_SCHEMA_VERSION),
-                    ("profile_id", profile.profile_id),
-                    ("profile_version", profile.profile_version),
-                ],
+        backend = SqliteLedgerBackend(conn, db_path=db_path, owns_connection=True)
+        try:
+            return cls.init_backend(
+                backend,
+                work_id=work_id,
+                edition_key=edition_key,
+                body_winnow_fingerprint=body_winnow_fingerprint,
+                profile=profile,
+                registry=registry,
+                register_in_registry=register_in_registry,
+                default_scope_label=default_scope_label,
             )
-            conn.execute(
-                """
-                INSERT INTO commits(
-                    commit_id, repo_id, branch_name, primary_scope_id, reveal_ordinal,
-                    reveal_char_end, stage, author_kind, author_id, message, manifest_hash,
-                    created_at
-                ) VALUES (?, ?, 'main', 'scope:main', 0, 0, ?, ?, 'kvcs-init', ?, ?, ?)
-                """,
-                (
-                    root_commit_id,
-                    repo_id,
-                    str(CommitStage.L0_ROUTE),
-                    str(AuthorKind.DETERMINISTIC),
-                    f"init {work_id}",
-                    manifest_hash,
-                    now,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO scopes(
-                    scope_id, scope_kind, parent_scope_id, opened_commit_id, status, label
-                ) VALUES ('scope:main', 'main', NULL, ?, 'active', ?)
-                """,
-                (root_commit_id, default_scope_label),
-            )
-            conn.executemany(
-                "INSERT INTO refs(ref_name, ref_kind, commit_id) VALUES (?, ?, ?)",
-                [
-                    ("refs/heads/main", "branch", root_commit_id),
-                    ("HEAD", "head", root_commit_id),
-                ],
-            )
-        return repo
+        except Exception:
+            backend.close()
+            raise
 
     def meta(self) -> dict[str, str]:
         """Return repository metadata mapping from ``repo_meta``."""
-        rows = self.conn.execute("SELECT key, value FROM repo_meta").fetchall()
-        return {str(r["key"]): str(r["value"]) for r in rows}
+        return self._backend.get_meta()
 
     def head_commit(self, branch_name: str = "main") -> CommitRecord:
         """Return the CommitRecord pointed to by ``refs/heads/<branch_name>``."""
-        cid = resolve_revision(self.conn, f"refs/heads/{branch_name}")
+        cid = self._backend.resolve_revision(f"refs/heads/{branch_name}")
         return self.get_commit(cid)
 
     def get_commit(self, commit_id: str) -> CommitRecord:
         """Load a CommitRecord by exact commit_id."""
-        row = self.conn.execute(
-            "SELECT * FROM commits WHERE commit_id = ?", (commit_id,)
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"Commit not found: {commit_id}")
-        parents = tuple(
-            str(r["parent_id"])
-            for r in self.conn.execute(
-                "SELECT parent_id FROM commit_parents WHERE commit_id = ? ORDER BY parent_order",
-                (commit_id,),
-            ).fetchall()
-        )
-        op_count = int(
-            self.conn.execute(
-                "SELECT COUNT(*) FROM commit_ops WHERE commit_id = ?", (commit_id,)
-            ).fetchone()[0]
-        )
-        return CommitRecord(
-            commit_id=str(row["commit_id"]),
-            repo_id=str(row["repo_id"]),
-            branch_name=str(row["branch_name"]),
-            primary_scope_id=str(row["primary_scope_id"]),
-            reveal_ordinal=int(row["reveal_ordinal"]),
-            reveal_char_end=row["reveal_char_end"],
-            stage=CommitStage(str(row["stage"])),
-            author_kind=AuthorKind(str(row["author_kind"])),
-            author_id=str(row["author_id"]),
-            message=str(row["message"]),
-            manifest_hash=str(row["manifest_hash"]),
-            created_at=str(row["created_at"]),
-            parent_ids=parents,
-            op_count=op_count,
-        )
+        return self._backend.get_commit(commit_id)
 
     def create_branch(self, branch_name: str, *, from_rev: str = "HEAD") -> str:
         """Create a new evolution branch pointer at *from_rev*."""
         ref_name = f"refs/heads/{branch_name}"
-        existing = self.conn.execute(
-            "SELECT 1 FROM refs WHERE ref_name = ?", (ref_name,)
-        ).fetchone()
-        if existing is not None:
+        if self._backend.get_ref(ref_name) is not None:
             raise ValueError(f"Branch already exists: {branch_name}")
-        cid = resolve_revision(self.conn, from_rev)
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO refs(ref_name, ref_kind, commit_id) VALUES (?, 'branch', ?)",
-                (ref_name, cid),
-            )
+        cid = self._backend.resolve_revision(from_rev)
+        self._backend.set_ref(ref_name, "branch", cid)
         return cid
 
     def create_tag(self, tag_name: str, *, rev: str = "HEAD") -> str:
         """Create or verify a narrative landmark tag pointing at *rev*."""
         ref_name = f"refs/tags/{tag_name}"
-        cid = resolve_revision(self.conn, rev)
-        with self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO refs(ref_name, ref_kind, commit_id) VALUES (?, 'tag', ?)",
-                (ref_name, cid),
-            )
+        cid = self._backend.resolve_revision(rev)
+        self._backend.set_ref(ref_name, "tag", cid)
         return cid
 
     def register_bridge_commit(
@@ -481,37 +493,25 @@ class KvcsRepository:
         if not required_chapters:
             raise ValueError("bridge_commit requires at least one chapter_id")
         serialized_ops = [_coerce_op(op).to_dict() for op in ops]
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO bridge_commits(
-                    bridge_id, required_chapters, ops_json, message
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (
-                    bridge_id,
-                    canonical_json(sorted(set(required_chapters))),
-                    canonical_json(serialized_ops),
-                    message,
-                ),
-            )
+        self._backend.register_bridge_commit(
+            bridge_id=bridge_id,
+            required_chapters=required_chapters,
+            ops=serialized_ops,
+            message=message,
+        )
 
     def list_unlocked_bridge_commits(self, read_chapters: set[str]) -> list[dict[str, Any]]:
         """Return bridge commits whose ``required_chapters`` are all in *read_chapters*."""
-        rows = self.conn.execute(
-            "SELECT bridge_id, required_chapters, ops_json, message FROM bridge_commits "
-            "ORDER BY bridge_id ASC"
-        ).fetchall()
         unlocked: list[dict[str, Any]] = []
-        for row in rows:
-            req = set(json.loads(str(row["required_chapters"])))
+        for entry in self._backend.list_bridge_commits():
+            req = set(entry["required_chapters"])
             if req.issubset(read_chapters):
                 unlocked.append(
                     {
-                        "bridge_id": str(row["bridge_id"]),
+                        "bridge_id": str(entry["bridge_id"]),
                         "required_chapters": sorted(req),
-                        "ops": json.loads(str(row["ops_json"])),
-                        "message": str(row["message"]),
+                        "ops": list(entry["ops"]),
+                        "message": str(entry["message"]),
                     }
                 )
         return unlocked
@@ -571,24 +571,11 @@ class KvcsRepository:
 
     def list_scopes(self) -> list[dict[str, Any]]:
         """List registered Narrative Scopes."""
-        rows = self.conn.execute(
-            "SELECT * FROM scopes ORDER BY opened_commit_id ASC, scope_id ASC"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return self._backend.list_scopes()
 
     def list_refs(self) -> list[dict[str, str]]:
         """List all repository refs (branches, tags, HEAD)."""
-        rows = self.conn.execute(
-            "SELECT ref_name, ref_kind, commit_id FROM refs ORDER BY ref_name"
-        ).fetchall()
-        return [
-            {
-                "ref_name": str(r["ref_name"]),
-                "ref_kind": str(r["ref_kind"]),
-                "commit_id": str(r["commit_id"]),
-            }
-            for r in rows
-        ]
+        return self._backend.list_refs()
 
     def list_commits(
         self,
@@ -598,17 +585,11 @@ class KvcsRepository:
         scope_id: str | None = None,
     ) -> list[CommitRecord]:
         """List commits along *rev* lineage filtered by horizon ceiling and optional scope."""
-        tip = resolve_revision(self.conn, rev)
-        chain = collect_ancestor_chain(self.conn, tip)
-        records: list[CommitRecord] = []
-        for crow in chain:
-            r_ord = int(crow["reveal_ordinal"])
-            if max_reveal_ordinal is not None and r_ord > max_reveal_ordinal:
-                continue
-            if scope_id is not None and str(crow["primary_scope_id"]) != scope_id:
-                continue
-            records.append(self.get_commit(str(crow["commit_id"])))
-        return records
+        return self._backend.list_commits(
+            rev=rev,
+            max_reveal_ordinal=max_reveal_ordinal,
+            scope_id=scope_id,
+        )
 
     def stage_ops(
         self,
@@ -624,7 +605,7 @@ class KvcsRepository:
         resolved_base = (
             base_commit_id
             if base_commit_id is not None
-            else resolve_revision(self.conn, f"refs/heads/{branch_name}")
+            else self._backend.resolve_revision(f"refs/heads/{branch_name}")
         )
 
         coerced: list[GraphOp] = []
@@ -653,10 +634,7 @@ class KvcsRepository:
                 continue
             seen_op_ids.add(assigned_id)
 
-            exists_row = self.conn.execute(
-                "SELECT 1 FROM commit_ops WHERE op_id = ?", (assigned_id,)
-            ).fetchone()
-            if exists_row is not None:
+            if self._backend.get_op(assigned_id) is not None:
                 rejections.append(
                     {
                         "index": idx,
@@ -689,21 +667,13 @@ class KvcsRepository:
             )
 
         status = "valid" if not rejections else "rejected"
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO staging_index(
-                    stage_slot, base_commit_id, proposed_ops_json, validation_status, rejection_json
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    slot,
-                    resolved_base,
-                    canonical_json([op.to_dict() for op in coerced]),
-                    status,
-                    canonical_json(rejections),
-                ),
-            )
+        self._backend.write_staging(
+            slot=slot,
+            base_commit_id=resolved_base,
+            proposed_ops=[op.to_dict() for op in coerced],
+            validation_status=status,
+            rejections=rejections,
+        )
         return StagingResult(
             stage_slot=slot,
             base_commit_id=resolved_base,
@@ -1000,9 +970,8 @@ class KvcsRepository:
             chapter_boundary: Whether to emit a checkpoint on boundary commit.
             checkpoint_config: Optional checkpointing configuration override.
             expected_parent_commit_id: Optional compare-and-swap guard. When supplied,
-                an atomic ``BEGIN IMMEDIATE`` check verifies that ``refs/heads/<branch_name>``
-                and the staged ``base_commit_id`` match this commit ID before mutating
-                ``commits`` or ``refs``.
+                an atomic check verifies that ``refs/heads/<branch_name>`` and the staged
+                ``base_commit_id`` match this commit ID before mutating commits or refs.
 
         Returns:
             The sealed :class:`CommitRecord`.
@@ -1017,291 +986,45 @@ class KvcsRepository:
         now = _utc_now_iso()
         stage_str = str(stage)
         author_str = str(author_kind)
+        meta = self.meta()
+        repo_id = meta["repo_id"]
 
-        started_tx = False
-        if not self.conn.in_transaction:
-            self.conn.execute("BEGIN IMMEDIATE")
-            started_tx = True
         try:
-            stage_row = self.conn.execute(
-                "SELECT * FROM staging_index WHERE stage_slot = ?", (slot,)
-            ).fetchone()
-            if stage_row is None:
-                raise ValueError(f"Nothing staged in slot {slot!r}; call stage_ops() first")
-            if str(stage_row["validation_status"]) != "valid":
-                raise ValueError(
-                    f"Cannot commit rejected staging slot {slot!r}: {stage_row['rejection_json']}"
-                )
-
-            base_commit_id = str(stage_row["base_commit_id"])
-            if expected_parent_commit_id is not None:
-                ref_row = self.conn.execute(
-                    "SELECT commit_id FROM refs WHERE ref_name = ?",
-                    (f"refs/heads/{branch_name}",),
-                ).fetchone()
-                actual_head = str(ref_row["commit_id"]) if ref_row is not None else None
-                if actual_head != expected_parent_commit_id:
-                    raise CommitConflictError(
-                        branch_name,
-                        expected_parent_commit_id,
-                        actual_head,
-                    )
-                if base_commit_id != expected_parent_commit_id:
-                    raise CommitConflictError(
-                        branch_name,
-                        expected_parent_commit_id,
-                        actual_head,
-                        message=(
-                            f"Commit conflict on branch {branch_name!r}: staged base "
-                            f"{base_commit_id!r} does not match expected parent "
-                            f"{expected_parent_commit_id!r}"
-                        ),
-                    )
-
-            parent_ids = [base_commit_id, *extra_parents]
-            for pid in parent_ids:
-                p_row = self.conn.execute(
-                    "SELECT reveal_ordinal, reveal_char_end FROM commits WHERE commit_id = ?",
-                    (pid,),
-                ).fetchone()
-                if p_row is None:
-                    raise ValueError(f"Unknown parent commit: {pid}")
-                parent_char_end = (
-                    int(p_row["reveal_char_end"]) if p_row["reveal_char_end"] is not None else None
-                )
-                self.profile.horizon_policy.validate_commit(
-                    ordinal=reveal_ordinal,
-                    char_end=reveal_char_end,
-                    parent_ordinal=int(p_row["reveal_ordinal"]),
-                    parent_char_end=parent_char_end,
-                )
-
-            ops_raw: list[dict[str, Any]] = json.loads(str(stage_row["proposed_ops_json"]))
-            meta = self.meta()
-            repo_id = meta["repo_id"]
-            manifest_hash = compute_manifest_hash(
+            commit_rec = self._backend.commit_atomic(
+                commit_id=commit_id,
                 repo_id=repo_id,
                 branch_name=branch_name,
                 primary_scope_id=primary_scope_id,
                 reveal_ordinal=reveal_ordinal,
                 reveal_char_end=reveal_char_end,
                 stage=stage_str,
-                parent_ids=parent_ids,
-                ops=ops_raw,
+                author_kind=author_str,
+                author_id=author_id,
+                message=message,
+                created_at=now,
+                slot=slot,
+                extra_parents=extra_parents,
+                expected_parent_commit_id=expected_parent_commit_id,
+                horizon_policy=self.profile.horizon_policy,
             )
-
-            self.conn.execute(
-                """
-                INSERT INTO commits(
-                    commit_id, repo_id, branch_name, primary_scope_id, reveal_ordinal,
-                    reveal_char_end, stage, author_kind, author_id, message, manifest_hash,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    commit_id,
-                    repo_id,
-                    branch_name,
-                    primary_scope_id,
-                    reveal_ordinal,
-                    reveal_char_end,
-                    stage_str,
-                    author_str,
-                    author_id,
-                    message,
-                    manifest_hash,
-                    now,
-                ),
-            )
-            for idx, pid in enumerate(parent_ids):
-                self.conn.execute(
-                    "INSERT INTO commit_parents(commit_id, parent_id, parent_order) "
-                    "VALUES (?, ?, ?)",
-                    (commit_id, pid, idx),
+        except CommitConflictError as exc:
+            for hook in self._commit_hooks:
+                hook.on_conflict(
+                    exc.branch_name,
+                    exc.expected_parent_commit_id,
+                    exc.actual_head_commit_id,
                 )
-
-            for order_idx, op in enumerate(ops_raw):
-                op_id = str(op["op_id"])
-                op_kind = str(op["op_kind"])
-                op_scope = str(op["scope_id"])
-                target_id = str(op["target_id"])
-                payload = dict(op["payload"])
-                evidence = dict(op.get("evidence", {}))
-
-                self.conn.execute(
-                    """
-                    INSERT INTO commit_ops(
-                        op_id, commit_id, op_order, op_kind, scope_id, target_id,
-                        payload_json, evidence_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        op_id,
-                        commit_id,
-                        order_idx,
-                        op_kind,
-                        op_scope,
-                        target_id,
-                        canonical_json(payload),
-                        canonical_json(evidence),
-                    ),
-                )
-
-                if op_kind == OpKind.OPEN_SCOPE:
-                    self.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO scopes(
-                            scope_id, scope_kind, parent_scope_id, opened_commit_id, status, label
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            op_scope,
-                            str(payload["scope_kind"]),
-                            payload.get("parent_scope_id"),
-                            commit_id,
-                            str(payload.get("lifecycle", "active")),
-                            str(payload.get("title", payload.get("label", op_scope))),
-                        ),
-                    )
-                elif op_kind == OpKind.CLOSE_SCOPE:
-                    self.conn.execute(
-                        "UPDATE scopes SET status = ? WHERE scope_id = ?",
-                        (str(payload["resolution_status"]), op_scope),
-                    )
-                elif op_kind == OpKind.ADD_MENTION:
-                    mid = str(payload.get("mention_id") or target_id)
-                    self.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO mentions(
-                            mention_id, scope_id, source_span_json, surface, mention_kind,
-                            introduced_commit_id
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            mid,
-                            op_scope,
-                            canonical_json(payload["source_span"]),
-                            str(payload["surface"]),
-                            str(payload["mention_kind"]),
-                            commit_id,
-                        ),
-                    )
-                    eid = payload.get("entity_id")
-                    bstatus = "active" if eid else "unresolved"
-                    self.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO mention_bindings(
-                            binding_id, mention_id, entity_id, commit_id, binding_status
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (new_ulid(), mid, eid, commit_id, bstatus),
-                    )
-                elif op_kind == OpKind.BIND_MENTION:
-                    mid = str(payload.get("mention_id") or target_id)
-                    eid = payload.get("entity_id")
-                    if payload.get("binding_status"):
-                        bstatus = str(payload["binding_status"])
-                    elif eid is None:
-                        bstatus = "unresolved"
-                    else:
-                        prior_bound = self.conn.execute(
-                            "SELECT 1 FROM mention_bindings "
-                            "WHERE mention_id = ? AND entity_id IS NOT NULL AND entity_id != ? "
-                            "LIMIT 1",
-                            (mid, str(eid)),
-                        ).fetchone()
-                        bstatus = "rebound" if prior_bound is not None else "active"
-                    self.conn.execute(
-                        """
-                        INSERT OR REPLACE INTO mention_bindings(
-                            binding_id, mention_id, entity_id, commit_id, binding_status
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            str(payload.get("binding_id") or new_ulid()),
-                            mid,
-                            eid,
-                            commit_id,
-                            bstatus,
-                        ),
-                    )
-                elif op_kind == OpKind.SPLIT_ENTITY:
-                    new_eid = str(payload["new_entity_id"])
-                    for mid in payload["reassigned_mention_ids"]:
-                        self.conn.execute(
-                            """
-                            INSERT OR REPLACE INTO mention_bindings(
-                                binding_id, mention_id, entity_id, commit_id, binding_status
-                            ) VALUES (?, ?, ?, ?, 'rebound')
-                            """,
-                            (new_ulid(), str(mid), new_eid, commit_id),
-                        )
-
-                # Persist explicit TMS premise_refs plus mention_ids auto-links on assertions.
-                dedup_justs: set[tuple[str, str, str]] = set()
-                for ref in op.get("premise_refs", []):
-                    key = (str(ref["premise_kind"]), str(ref["premise_id"]), str(ref["relation"]))
-                    dedup_justs.add(key)
-                if op_kind == OpKind.ADD_ASSERTION:
-                    for mid in payload.get("mention_ids", []):
-                        dedup_justs.add((str(PremiseKind.MENTION), str(mid), "supports"))
-                    object_version = payload.get("object_version")
-                    if object_version:
-                        dedup_justs.add(
-                            (
-                                str(PremiseKind.DOCUMENT_VERSION),
-                                document_version_key(
-                                    str(payload["object_ref"]), str(object_version)
-                                ),
-                                "depends_on",
-                            )
-                        )
-                    subject_version = payload.get("subject_version")
-                    if subject_version:
-                        dedup_justs.add(
-                            (
-                                str(PremiseKind.DOCUMENT_VERSION),
-                                document_version_key(
-                                    str(payload["subject_id"]), str(subject_version)
-                                ),
-                                "depends_on",
-                            )
-                        )
-                for pkind, pid, rel in sorted(dedup_justs):
-                    self.conn.execute(
-                        """
-                        INSERT INTO justifications(
-                            justification_id, derived_op_id, premise_kind, premise_id, relation
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (new_ulid(), op_id, pkind, pid, rel),
-                    )
-
-            self.conn.execute(
-                "INSERT OR REPLACE INTO refs(ref_name, ref_kind, commit_id) "
-                "VALUES (?, 'branch', ?)",
-                (f"refs/heads/{branch_name}", commit_id),
-            )
-            self.conn.execute(
-                "INSERT OR REPLACE INTO refs(ref_name, ref_kind, commit_id) "
-                "VALUES ('HEAD', 'head', ?)",
-                (commit_id,),
-            )
-            self.conn.execute("DELETE FROM staging_index WHERE stage_slot = ?", (slot,))
-            if started_tx:
-                self.conn.commit()
-        except Exception:
-            if started_tx:
-                self.conn.rollback()
             raise
 
+        ops_raw = self._backend.list_commit_ops(commit_id=commit_id)
+
         # Compute depth and write derived OSTRICH/COBRA checkpoint outside staging tx.
-        chain = collect_ancestor_chain(self.conn, commit_id)
+        chain = self._backend.collect_ancestor_chain(commit_id)
         depth = max(len(chain) - 1, 0)
         on_interval = cfg.interval_commits > 0 and depth > 0 and depth % cfg.interval_commits == 0
         if cfg.enabled and (on_interval or chapter_boundary):
             state = project_state_from_conn(
-                self.conn,
+                self._backend,
                 profile=self.profile,
                 registry=self.registry,
                 rev=commit_id,
@@ -1311,27 +1034,61 @@ class KvcsRepository:
                 canonical_json(state.to_canonical_dict()).encode("utf-8"),
                 prefer=cfg.compression,
             )
-            with self.conn:
-                self.conn.execute(
-                    """
-                    INSERT OR REPLACE INTO materialized_checkpoints(
-                        commit_id, state_hash, schema_version, entity_count, assertion_count,
-                        state_blob_zstd
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        commit_id,
-                        state.state_hash(),
-                        KVCS_SCHEMA_VERSION,
-                        len(state.entities),
-                        len(state.assertions),
-                        blob,
-                    ),
-                )
+            self._backend.save_checkpoint(
+                commit_id=commit_id,
+                state_hash=state.state_hash(),
+                schema_version=KVCS_SCHEMA_VERSION,
+                entity_count=len(state.entities),
+                assertion_count=len(state.assertions),
+                state_blob=blob,
+            )
 
-        commit_rec = self.get_commit(commit_id)
         self._last_commit_index_purges = self._notify_index_hooks_on_commit(commit_rec, ops_raw)
+        if self._commit_hooks:
+            retracted_vkeys, purged_vkeys = self._extract_retraction_flags(ops_raw)
+            event = CommitEvent(
+                commit_id=commit_rec.commit_id,
+                repo_id=commit_rec.repo_id,
+                branch_name=commit_rec.branch_name,
+                primary_scope_id=commit_rec.primary_scope_id,
+                reveal_ordinal=commit_rec.reveal_ordinal,
+                reveal_char_end=commit_rec.reveal_char_end,
+                op_count=len(ops_raw),
+                op_kinds=tuple(str(op["op_kind"]) for op in ops_raw),
+                retracted_version_keys=retracted_vkeys,
+                purged_version_keys=purged_vkeys,
+            )
+            for hook in self._commit_hooks:
+                hook.on_commit(event)
         return commit_rec
+
+    def _extract_retraction_flags(
+        self, ops_raw: Sequence[Mapping[str, Any]]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Collect retracted and ``content_removed=True`` document version keys."""
+        retracted: list[str] = []
+        purged: list[str] = []
+        for op in ops_raw:
+            op_kind = str(op.get("op_kind") or "")
+            payload = op.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            if op_kind == OpKind.RETRACT_DOCUMENT:
+                doc_id = str(payload["doc_id"])
+                version = str(payload["version"])
+                vkey = document_version_key(doc_id, version)
+                retracted.append(vkey)
+                if bool(payload.get("content_removed", False)):
+                    purged.append(vkey)
+            elif op_kind == OpKind.CORRECT_COMMIT:
+                reps = payload.get("replacement_ops")
+                if isinstance(reps, Sequence) and not isinstance(reps, (str, bytes)):
+                    sub_ret, sub_purged = self._extract_retraction_flags(
+                        [r for r in reps if isinstance(r, Mapping)]
+                    )
+                    retracted.extend(sub_ret)
+                    purged.extend(sub_purged)
+        return tuple(retracted), tuple(purged)
 
     def _extract_retraction_targets(
         self, ops_raw: Sequence[Mapping[str, Any]]
@@ -1362,7 +1119,7 @@ class KvcsRepository:
         commit_rec: CommitRecord,
         ops_raw: Sequence[Mapping[str, Any]],
     ) -> int:
-        """Notify registered retriever index hooks after SQLite commit completion."""
+        """Notify registered retriever index hooks after commit completion."""
         if not self._index_hooks:
             return 0
         records = extract_indexable_records(commit_rec, ops_raw)
@@ -1414,29 +1171,14 @@ class KvcsRepository:
         """
         if hook is None:
             raise ValueError("hook must not be None")
-        tip = resolve_revision(self.conn, rev)
-        chain = collect_ancestor_chain(self.conn, tip)
+        tip = self._backend.resolve_revision(rev)
+        chain = self._backend.collect_ancestor_chain(tip)
         repo_id = self.meta().get("repo_id", "")
         indexed_count = 0
         for crow in chain:
             cid = str(crow["commit_id"])
             commit_rec = self.get_commit(cid)
-            op_rows = self.conn.execute(
-                "SELECT op_id, op_kind, scope_id, target_id, payload_json, evidence_json "
-                "FROM commit_ops WHERE commit_id = ? ORDER BY op_order ASC",
-                (cid,),
-            ).fetchall()
-            ops_raw = [
-                {
-                    "op_id": str(r["op_id"]),
-                    "op_kind": str(r["op_kind"]),
-                    "scope_id": str(r["scope_id"]),
-                    "target_id": str(r["target_id"]),
-                    "payload": json.loads(str(r["payload_json"])),
-                    "evidence": json.loads(str(r["evidence_json"])),
-                }
-                for r in op_rows
-            ]
+            ops_raw = self._backend.list_commit_ops(commit_id=cid)
             records = extract_indexable_records(commit_rec, ops_raw)
             hook.on_commit(commit=commit_rec, records=records)
             indexed_count += len(records)

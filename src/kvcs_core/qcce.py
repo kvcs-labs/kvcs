@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -24,6 +23,7 @@ from kvcs_core.projector import (
     project_state,
     resolve_revision,
 )
+from kvcs_core.storage import LedgerBackend, _as_backend
 from kvcs_core.views import ProjectedStateView, project_view
 
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
@@ -105,12 +105,6 @@ def _matches_label(label: str, question_lower: str) -> bool:
         pattern = rf"(?<!\w){re.escape(norm)}(?!\w)"
         return re.search(pattern, question_lower) is not None
     return norm in question_lower
-
-
-def _as_conn(repo_or_conn: Any) -> sqlite3.Connection:
-    if isinstance(repo_or_conn, sqlite3.Connection):
-        return repo_or_conn
-    return repo_or_conn.conn
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,7 +386,7 @@ def compile_rule_ir(
 
 
 def _discover_local_targets(
-    conn: sqlite3.Connection,
+    backend: LedgerBackend,
     *,
     rev: str,
     ir: QueryIR,
@@ -400,11 +394,11 @@ def _discover_local_targets(
     """Discover horizon-safe local entity, assertion, and document IDs around ``ir.seed_entities``.
 
     Complexity:
-        Time: O(|visible_assertion_ops| * ir.hops + |visible_doc_ops|) SQL scan over
+        Time: O(|visible_assertion_ops| * ir.hops + |visible_doc_ops|) scan over
             horizon-admissible commits; Space: O(|discovered_entities| + |discovered_assertions|).
     """
-    tip_commit_id = resolve_revision(conn, rev)
-    chain = collect_ancestor_chain(conn, tip_commit_id)
+    tip_commit_id = resolve_revision(backend, rev)
+    chain = collect_ancestor_chain(backend, tip_commit_id)
     filtered_chain = [
         c
         for c in chain
@@ -415,19 +409,16 @@ def _discover_local_targets(
         return set(ir.seed_entities), set(), set(), {}
 
     superseded_op_ids: set[str] = set()
-    correct_rows = conn.execute(
-        "SELECT op_id, commit_id, scope_id, target_id, payload_json, evidence_json "
-        "FROM commit_ops WHERE op_kind = ?",
-        (OpKind.CORRECT_COMMIT,),
-    ).fetchall()
+    correct_rows = backend.list_commit_ops(op_kind=OpKind.CORRECT_COMMIT)
     visible_correct_rows: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
     for row in correct_rows:
         if str(row["commit_id"]) not in allowed_commits:
             continue
-        ev = json.loads(str(row["evidence_json"]))
-        if ir.max_char_end is not None and int(ev.get("char_end", 0)) > ir.max_char_end:
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+        if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
             continue
-        pl = json.loads(str(row["payload_json"]))
+        pl = row["payload"]
         sup_id = pl.get("superseded_op_id")
         if sup_id:
             superseded_op_ids.add(str(sup_id))
@@ -449,7 +440,8 @@ def _discover_local_targets(
     ) -> None:
         if ir.scope_id is not None and op_scope != ir.scope_id:
             return
-        if ir.max_char_end is not None and int(evidence.get("char_end", 0)) > ir.max_char_end:
+        ev_c_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
+        if ir.max_char_end is not None and ev_c_end > ir.max_char_end:
             return
         aid = str(payload.get("assertion_id") or target_id)
         subj = str(payload.get("subject_id") or "")
@@ -460,29 +452,28 @@ def _discover_local_targets(
             seen_assertion_op.add(key)
             assertions_index.append((aid, subj, obj, op_id, ev_doc))
 
-    for row in conn.execute(
-        "SELECT op_id, commit_id, op_kind, scope_id, target_id, payload_json, evidence_json "
-        "FROM commit_ops WHERE op_kind IN (?, ?, ?, ?, ?)",
-        (
+    for row in backend.list_commit_ops(
+        op_kind=(
             OpKind.ADD_ASSERTION,
             OpKind.LINK_IDENTITY,
             OpKind.RETRACT_DOCUMENT,
             OpKind.SUPERSEDE_DOCUMENT,
             OpKind.REGISTER_DOCUMENT,
-        ),
-    ).fetchall():
+        )
+    ):
         cid = str(row["commit_id"])
         if cid not in allowed_commits:
             continue
         op_id = str(row["op_id"])
         if op_id in superseded_op_ids:
             continue
-        ev = json.loads(str(row["evidence_json"]))
-        if ir.max_char_end is not None and int(ev.get("char_end", 0)) > ir.max_char_end:
+        ev = row["evidence"]
+        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+        if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
             continue
         op_kind = str(row["op_kind"])
         op_scope = str(row["scope_id"])
-        pl = json.loads(str(row["payload_json"]))
+        pl = row["payload"]
         if op_kind == OpKind.ADD_ASSERTION:
             _record_assertion_candidate(op_id, op_scope, str(row["target_id"]), pl, ev)
         elif op_kind == OpKind.LINK_IDENTITY:
@@ -560,7 +551,7 @@ def _discover_local_targets(
         while tms_queue:
             curr_aid = tms_queue.pop(0)
             impact = compute_tms_impact_set(
-                conn,
+                backend,
                 premise_kind=PremiseKind.ASSERTION,
                 premise_id=curr_aid,
                 max_reveal_ordinal=ir.max_reveal_ordinal,
@@ -642,12 +633,12 @@ def build_closure_bundle(
         ValueError: If ``max_items < 0`` or revision/horizon inputs are invalid.
     """
     _require_non_negative_int(max_items, "max_items")
-    conn = _as_conn(repo_or_conn)
+    backend = _as_backend(repo_or_conn)
     proj_as_of = None if ir.mode == QueryMode.INTERVAL_SOFT else ir.as_of
 
     hop_distances: dict[str, int] = {}
     if ir.seed_entities:
-        ent_ids, asrt_ids, doc_ids, hop_distances = _discover_local_targets(conn, rev=rev, ir=ir)
+        ent_ids, asrt_ids, doc_ids, hop_distances = _discover_local_targets(backend, rev=rev, ir=ir)
         state = project_local_state(
             repo_or_conn,
             entity_ids=sorted(ent_ids),
@@ -676,28 +667,25 @@ def build_closure_bundle(
     }
     extra_terminal_aids: set[str] = set()
     if ir.seed_entities:
-        tip_commit_id = resolve_revision(conn, rev)
-        chain = collect_ancestor_chain(conn, tip_commit_id)
+        tip_commit_id = resolve_revision(backend, rev)
+        chain = collect_ancestor_chain(backend, tip_commit_id)
         allowed_commits = {
             str(c["commit_id"])
             for c in chain
             if ir.max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= ir.max_reveal_ordinal
         }
-        for row in conn.execute(
-            "SELECT op_id, commit_id, scope_id, target_id, payload_json, evidence_json "
-            "FROM commit_ops WHERE op_kind = ?",
-            (OpKind.TRANSITION_ASSERTION,),
-        ).fetchall():
+        for row in backend.list_commit_ops(op_kind=OpKind.TRANSITION_ASSERTION):
             if str(row["commit_id"]) not in allowed_commits:
                 continue
             if str(row["op_id"]) in state.superseded_ops:
                 continue
             if ir.scope_id is not None and str(row["scope_id"]) != ir.scope_id:
                 continue
-            ev = json.loads(str(row["evidence_json"]))
-            if ir.max_char_end is not None and int(ev.get("char_end", 0)) > ir.max_char_end:
+            ev = row["evidence"]
+            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
+            if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
                 continue
-            pl = json.loads(str(row["payload_json"]))
+            pl = row["payload"]
             if str(pl.get("to_status") or "") in _TERMINAL_STATUS_STRINGS:
                 extra_terminal_aids.add(str(pl.get("assertion_id") or row["target_id"]))
 
