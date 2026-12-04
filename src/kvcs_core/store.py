@@ -1062,6 +1062,13 @@ class KvcsRepository:
                 not match the current branch head or staged base commit.
             ValueError: If the staging slot is empty/rejected or parent validation fails.
         """
+        if reveal_char_end is not None and (
+            isinstance(reveal_char_end, bool)
+            or not isinstance(reveal_char_end, int)
+            or reveal_char_end < 0
+        ):
+            raise ValueError("reveal_char_end must be None or a non-negative integer")
+
         cfg = checkpoint_config or CheckpointConfig()
         commit_id = new_ulid()
         now = _utc_now_iso()
