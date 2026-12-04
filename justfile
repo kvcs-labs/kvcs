@@ -19,7 +19,8 @@ check-rust:
     cargo test --manifest-path rust/Cargo.toml --workspace --locked
 
 check-wasm:
-    bash rust/check-wasm.sh
+    bash rust/pack-js-core.sh
+    bash rust/check-js-core.sh
 
 check-native:
     bash rust/check-native.sh

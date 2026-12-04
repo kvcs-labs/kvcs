@@ -39,3 +39,52 @@ pub fn replay_json(input: &[u8]) -> Result<ReplayResult, JsValue> {
         .map(ReplayResult)
         .map_err(|error| JsValue::from_str(error.code()))
 }
+
+/// Validate a candidate against the supplied versioned snapshot.
+#[wasm_bindgen(js_name = validateCommitJson)]
+pub fn validate_commit_json(input: &[u8]) -> Result<(), JsValue> {
+    kvcs_kernel::validate_commit_json(input).map_err(|error| JsValue::from_str(error.code()))
+}
+
+/// A projection with separate provenance bytes.
+#[wasm_bindgen]
+pub struct ProjectResult {
+    state: ReplayResult,
+    origins: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl ProjectResult {
+    #[wasm_bindgen(getter, js_name = stateHash)]
+    pub fn state_hash(&self) -> String {
+        self.state.state_hash()
+    }
+
+    #[wasm_bindgen(getter, js_name = hiddenOperations)]
+    pub fn hidden_operations(&self) -> usize {
+        self.state.hidden_operations()
+    }
+
+    #[wasm_bindgen(js_name = takeCanonicalState)]
+    pub fn take_canonical_state(&mut self) -> Box<[u8]> {
+        self.state.take_canonical_state()
+    }
+
+    #[wasm_bindgen(js_name = takeOrigins)]
+    pub fn take_origins(&mut self) -> Box<[u8]> {
+        std::mem::take(&mut self.origins).into_boxed_slice()
+    }
+}
+
+/// Project a versioned snapshot with visible record provenance.
+#[wasm_bindgen(js_name = projectJson)]
+pub fn project_json(input: &[u8]) -> Result<ProjectResult, JsValue> {
+    let project = || {
+        let result = kvcs_kernel::project_json(input)?;
+        Ok::<_, kvcs_kernel::ReplayError>(ProjectResult {
+            origins: result.origins_json()?,
+            state: ReplayResult(result.projection),
+        })
+    };
+    project().map_err(|error| JsValue::from_str(error.code()))
+}
