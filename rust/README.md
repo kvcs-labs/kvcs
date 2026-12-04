@@ -119,6 +119,33 @@ raises `NativeReplayUnavailableError`; a kernel rejection raises
 `NativeReplayError` with a stable `code`. The adapter never falls back to Python.
 Existing repository, RPC, and CLI projection calls keep their Python implementation.
 
+### Typed Python Core
+
+Build or install matching `kvcs==0.0.4` and `kvcs-native==0.0.4` artifacts to use
+`kvcs_core.core`. The previously released native `0.1.0` wheel exposes raw replay
+only, so use an exact pin for this preview.
+
+```python
+from hashlib import sha256
+
+from kvcs_core.core import (
+    AddEntity, Commit, Horizon, Snapshot, SourceSpan, project, validate_commit,
+)
+
+quote = "Alice"
+span = SourceSpan("doc@1", "block", 0, len(quote), sha256(quote.encode()).hexdigest(), quote)
+root = Commit("root", (), 0)
+tip = Commit("tip", ("root",), 1, (AddEntity("op:1", "alice", "PERSON", span),))
+validate_commit(Snapshot((root,)), tip)
+result = project(Snapshot((root, tip)), revision="tip", horizon=Horizon(max_char_end=5))
+assert result.origins[0].evidence == span
+```
+
+`Projection` provides `canonical_bytes`, `state_hash`, `hidden_operations`, and
+`origins`. `KvcsError.code` describes rejection, including `NATIVE_UNAVAILABLE`
+and `NATIVE_INCOMPATIBLE` for missing or older replay-only extensions. The typed
+interface does not read from or write to any repository.
+
 ## Verification
 
 Run `just check` from the repository root. In addition to Cargo, rustfmt, and

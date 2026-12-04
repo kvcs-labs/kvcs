@@ -28,6 +28,10 @@ KVCS compiles evolving knowledge into an immutable SQLite commit DAG of **18 typ
 
 ## Quick Start
 
+For new integrations, see the [core boundary and repository layout](docs/core-boundary.md)
+and the [typed Python interface](rust/README.md#typed-python-core). The repository
+and CLI examples below use the existing Python implementation.
+
 ```sh
 uv sync
 just check

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +17,39 @@ pub struct Projection {
     pub canonical_state: Vec<u8>,
     pub state_hash: String,
     pub hidden_operations: usize,
+}
+
+/// An ordinal and optional character bound for one projection.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Horizon {
+    pub max_reveal_ordinal: Option<u64>,
+    pub max_char_end: Option<u64>,
+}
+
+/// Origin of an entity or name that actually entered the projection.
+#[derive(PartialEq, Eq, Serialize)]
+pub struct Origin {
+    pub record_kind: &'static str,
+    pub record_id: String,
+    pub applied_commit_id: String,
+    pub applied_op_id: String,
+    pub source_op_id: Option<String>,
+    pub replacement_index: Option<usize>,
+    pub evidence: Map<String, Value>,
+}
+
+/// A projection and its provenance, which is not part of the state hash.
+pub struct Projected {
+    pub projection: Projection,
+    pub origins: Vec<Origin>,
+}
+
+impl Projected {
+    /// Encode provenance separately from the canonical state.
+    pub fn origins_json(&self) -> Result<Vec<u8>, ReplayError> {
+        serde_json::to_vec(&self.origins).map_err(|_| ReplayError::EncodingFailed)
+    }
 }
 
 impl std::fmt::Debug for Projection {
@@ -89,32 +122,45 @@ struct Request {
     referenced_ops: Vec<ReferencedOperation>,
 }
 
+/// An in-memory ledger snapshot supplied by the caller.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReferencedOperation {
-    reveal_ordinal: u64,
-    op: Operation,
+pub struct Snapshot {
+    pub main_scope_title: String,
+    pub commits: Vec<Commit>,
+    #[serde(default)]
+    pub referenced_ops: Vec<ReferencedOperation>,
 }
 
+/// A committed leaf operation not present in the selected ancestry.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Commit {
-    commit_id: String,
-    parent_ids: Vec<String>,
-    reveal_ordinal: u64,
-    reveal_char_end: Option<u64>,
-    ops: Vec<Operation>,
+pub struct ReferencedOperation {
+    pub reveal_ordinal: u64,
+    pub op: Operation,
 }
 
+/// An immutable ledger record when supplied to a kernel operation.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Operation {
-    op_id: String,
-    op_kind: String,
-    scope_id: String,
-    target_id: String,
-    payload: Map<String, Value>,
-    evidence: Map<String, Value>,
+pub struct Commit {
+    pub commit_id: String,
+    pub parent_ids: Vec<String>,
+    pub reveal_ordinal: u64,
+    pub reveal_char_end: Option<u64>,
+    pub ops: Vec<Operation>,
+}
+
+/// A tagged operation and its evidence in the v1 ledger representation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Operation {
+    pub op_id: String,
+    pub op_kind: String,
+    pub scope_id: String,
+    pub target_id: String,
+    pub payload: Map<String, Value>,
+    pub evidence: Map<String, Value>,
 }
 
 struct Leaf<'a> {
@@ -180,10 +226,17 @@ impl<'a> Leaf<'a> {
         commit: &Commit,
         entities: &mut Map<String, Value>,
         names: &mut Map<String, Value>,
-    ) {
-        if self.kind == "ADD_ENTITY" {
-            entities.entry(self.id).or_insert_with(|| {
-                json!({
+    ) -> bool {
+        let records = if self.kind == "ADD_ENTITY" {
+            entities
+        } else {
+            names
+        };
+        if records.contains_key(self.id) {
+            return false;
+        }
+        let record = if self.kind == "ADD_ENTITY" {
+            json!({
                     "entity_id": self.id,
                     "entity_type": self.payload["entity_type"],
                     "scope_id": MAIN_SCOPE,
@@ -191,10 +244,9 @@ impl<'a> Leaf<'a> {
                     "demoted_descriptor": false,
                     "introduced_commit_id": commit.commit_id,
                     "first_reveal": commit.reveal_ordinal,
-                })
-            });
+            })
         } else {
-            names.entry(self.id).or_insert_with(|| json!({
+            json!({
                 "name_id": self.id,
                 "entity_id": self.payload["entity_id"],
                 "display_text": self.payload["display_text"],
@@ -202,15 +254,17 @@ impl<'a> Leaf<'a> {
                 "scope_id": MAIN_SCOPE,
                 "first_reveal": commit.reveal_ordinal,
                 "evidence": self.evidence,
-            }));
-        }
+            })
+        };
+        records.insert(self.id.to_owned(), record);
+        true
     }
 }
 
 enum Effect<'a> {
     Leaf(Leaf<'a>),
     Pick(&'a str),
-    Correct(&'a str, Vec<Leaf<'a>>),
+    Correct(&'a str, &'a str, Vec<Leaf<'a>>),
 }
 
 fn prepare(op: &Operation) -> Result<(u64, Effect<'_>), ReplayError> {
@@ -225,7 +279,7 @@ fn prepare(op: &Operation) -> Result<(u64, Effect<'_>), ReplayError> {
             Effect::Pick(required_str(&op.payload, "source_op_id")?)
         }
         "CORRECT_COMMIT" => {
-            required_str(&op.payload, "target_commit_id")?;
+            let target_commit = required_str(&op.payload, "target_commit_id")?;
             required_str(&op.payload, "reason")?;
             let target = required_str(&op.payload, "superseded_op_id")?;
             let replacements = op
@@ -252,7 +306,7 @@ fn prepare(op: &Operation) -> Result<(u64, Effect<'_>), ReplayError> {
                     object("evidence", &op.evidence)?,
                 )?);
             }
-            Effect::Correct(target, leaves)
+            Effect::Correct(target_commit, target, leaves)
         }
         "ADD_ENTITY" | "ADD_NAME" => {
             let leaf = Leaf::from_op(op)?;
@@ -276,15 +330,204 @@ pub fn replay_json(input: &[u8]) -> Result<Projection, ReplayError> {
         return Err(ReplayError::UnsupportedPolicy);
     }
 
-    let chain = ancestor_order(&request)?;
+    let horizon = Horizon {
+        max_reveal_ordinal: request.max_reveal_ordinal,
+        max_char_end: request.max_char_end,
+    };
+    let chain = ancestor_order(request.commits.iter(), &request.tip_commit_id)?;
+    Ok(project_chain(
+        &chain,
+        &request.referenced_ops,
+        &request.main_scope_title,
+        horizon,
+        false,
+    )?
+    .projection)
+}
+
+/// Validate a proposed append against its ancestry without projecting or writing.
+/// The caller must separately enforce append-only persistence and branch-head CAS.
+pub fn validate_commit(snapshot: &Snapshot, candidate: &Commit) -> Result<(), ReplayError> {
+    if candidate.parent_ids.is_empty() && !snapshot.commits.is_empty() {
+        return Err(ReplayError::InvalidDag);
+    }
+    let chain = ancestor_order(
+        snapshot.commits.iter().chain([candidate]),
+        &candidate.commit_id,
+    )?;
+    // An append must not reuse an operation ID on another supplied branch.
+    let candidate_ops: BTreeSet<_> = candidate.ops.iter().map(|op| &op.op_id).collect();
+    if snapshot
+        .commits
+        .iter()
+        .flat_map(|commit| &commit.ops)
+        .any(|op| candidate_ops.contains(&op.op_id))
+    {
+        return Err(ReplayError::DuplicateOperation);
+    }
+    Prepared::new(&chain, &snapshot.referenced_ops).map(|_| ())
+}
+
+/// Validate a proposed commit from the v1 binding input without writing state.
+pub fn validate_commit_json(input: &[u8]) -> Result<(), ReplayError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        version: u32,
+        snapshot: Snapshot,
+        commit: Commit,
+    }
+    let input: Input = serde_json::from_slice(input).map_err(|_| ReplayError::InvalidInput)?;
+    if input.version != 1 {
+        return Err(ReplayError::UnsupportedVersion);
+    }
+    validate_commit(&input.snapshot, &input.commit)
+}
+
+/// Compute the same canonical state as replay v1, with separate record provenance.
+pub fn project(
+    snapshot: &Snapshot,
+    revision: &str,
+    horizon: Horizon,
+) -> Result<Projected, ReplayError> {
+    let chain = ancestor_order(snapshot.commits.iter(), revision)?;
+    project_chain(
+        &chain,
+        &snapshot.referenced_ops,
+        &snapshot.main_scope_title,
+        horizon,
+        true,
+    )
+}
+
+/// Project a v1 binding input and return canonical state with separate provenance.
+pub fn project_json(input: &[u8]) -> Result<Projected, ReplayError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        version: u32,
+        snapshot: Snapshot,
+        revision: String,
+        horizon: Horizon,
+    }
+    let input: Input = serde_json::from_slice(input).map_err(|_| ReplayError::InvalidInput)?;
+    if input.version != 1 {
+        return Err(ReplayError::UnsupportedVersion);
+    }
+    project(&input.snapshot, &input.revision, input.horizon)
+}
+
+type IndexedOperation<'a> = (&'a Commit, u64, Effect<'a>);
+
+struct Prepared<'a> {
+    ops: BTreeMap<&'a str, IndexedOperation<'a>>,
+    references: BTreeMap<&'a str, (u64, Leaf<'a>)>,
+}
+
+impl<'a> Prepared<'a> {
+    fn new(chain: &[&'a Commit], refs: &'a [ReferencedOperation]) -> Result<Self, ReplayError> {
+        let mut ops = BTreeMap::new();
+        let mut references = BTreeMap::new();
+        for &commit in chain {
+            for op in &commit.ops {
+                if op.op_id.is_empty() || op.target_id.is_empty() {
+                    return Err(ReplayError::InvalidOperation);
+                }
+                let (end, effect) = prepare(op)?;
+                if ops
+                    .insert(op.op_id.as_str(), (commit, end, effect))
+                    .is_some()
+                {
+                    return Err(ReplayError::DuplicateOperation);
+                }
+            }
+        }
+        for reference in refs {
+            let op = &reference.op;
+            if op.op_id.is_empty() || op.target_id.is_empty() {
+                return Err(ReplayError::InvalidOperation);
+            }
+            if ops.contains_key(op.op_id.as_str())
+                || references
+                    .insert(
+                        op.op_id.as_str(),
+                        (reference.reveal_ordinal, Leaf::from_op(op)?),
+                    )
+                    .is_some()
+            {
+                return Err(ReplayError::DuplicateOperation);
+            }
+        }
+        let prepared = Self { ops, references };
+        let commits: BTreeMap<_, _> = chain
+            .iter()
+            .map(|&commit| (commit.commit_id.as_str(), commit))
+            .collect();
+        for (commit, _, effect) in prepared.ops.values() {
+            match effect {
+                Effect::Pick(source) => {
+                    prepared.source_leaf(source)?;
+                }
+                Effect::Correct(target_commit, target, _) => {
+                    let (owner, _, target_effect) = prepared
+                        .ops
+                        .get(target)
+                        .ok_or(ReplayError::MissingSourceOperation)?;
+                    if owner.commit_id != *target_commit
+                        || !matches!(target_effect, Effect::Leaf(_))
+                        || !has_ancestor(commit, target_commit, &commits)
+                    {
+                        return Err(ReplayError::InvalidOperation);
+                    }
+                }
+                Effect::Leaf(_) => {}
+            }
+        }
+        Ok(prepared)
+    }
+
+    fn source_leaf(&self, source: &str) -> Result<(u64, &Leaf<'a>), ReplayError> {
+        match self.ops.get(source) {
+            Some((commit, _, Effect::Leaf(leaf))) => Ok((commit.reveal_ordinal, leaf)),
+            Some(_) => Err(ReplayError::UnsupportedOperation),
+            None => self
+                .references
+                .get(source)
+                .map(|(ordinal, leaf)| (*ordinal, leaf))
+                .ok_or(ReplayError::MissingSourceOperation),
+        }
+    }
+}
+
+fn has_ancestor(commit: &Commit, target: &str, commits: &BTreeMap<&str, &Commit>) -> bool {
+    let mut pending: Vec<_> = commit.parent_ids.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if id == target {
+            return true;
+        }
+        if seen.insert(id) {
+            pending.extend(commits[id].parent_ids.iter().map(String::as_str));
+        }
+    }
+    false
+}
+
+fn project_chain(
+    chain: &[&Commit],
+    references: &[ReferencedOperation],
+    title: &str,
+    horizon: Horizon,
+    trace: bool,
+) -> Result<Projected, ReplayError> {
+    let prepared = Prepared::new(chain, references)?;
     let mut entities = Map::new();
     let mut entity_names = Map::new();
     let mut applied_commit_ids = Vec::new();
-    let mut ops = BTreeMap::new();
-    let mut references = BTreeMap::new();
     let mut superseded_ops = BTreeMap::new();
+    let mut origins = Vec::new();
     let mut hidden_operations = 0;
-    let ordinal_limit = request.max_reveal_ordinal.unwrap_or_else(|| {
+    let ordinal_limit = horizon.max_reveal_ordinal.unwrap_or_else(|| {
         chain
             .iter()
             .map(|commit| commit.reveal_ordinal)
@@ -292,83 +535,63 @@ pub fn replay_json(input: &[u8]) -> Result<Projection, ReplayError> {
             .unwrap_or(0)
     });
     let visible = |ordinal, end| {
-        ordinal <= ordinal_limit && request.max_char_end.is_none_or(|limit| end <= limit)
+        ordinal <= ordinal_limit && horizon.max_char_end.is_none_or(|limit| end <= limit)
     };
 
-    for commit in &chain {
+    for commit in chain {
         for op in &commit.ops {
-            if op.op_id.is_empty() || op.target_id.is_empty() {
-                return Err(ReplayError::InvalidOperation);
-            }
-            let (end, effect) = prepare(op)?;
-            if let Effect::Correct(target, _) = &effect
-                && visible(commit.reveal_ordinal, end)
+            let (_, end, effect) = &prepared.ops[op.op_id.as_str()];
+            if let Effect::Correct(_, target, _) = effect
+                && visible(commit.reveal_ordinal, *end)
             {
-                superseded_ops.insert(*target, commit.commit_id.as_str());
-            }
-            if ops
-                .insert(op.op_id.as_str(), (commit.reveal_ordinal, end, effect))
-                .is_some()
-            {
-                return Err(ReplayError::DuplicateOperation);
+                let (owner, target_end, _) = prepared.ops[target];
+                if visible(owner.reveal_ordinal, target_end) {
+                    superseded_ops.insert(*target, commit.commit_id.as_str());
+                }
             }
         }
     }
-    for reference in &request.referenced_ops {
-        let op = &reference.op;
-        if op.op_id.is_empty() || op.target_id.is_empty() {
-            return Err(ReplayError::InvalidOperation);
-        }
-        if ops.contains_key(op.op_id.as_str())
-            || references
-                .insert(
-                    op.op_id.as_str(),
-                    (reference.reveal_ordinal, Leaf::from_op(op)?),
-                )
-                .is_some()
-        {
-            return Err(ReplayError::DuplicateOperation);
-        }
-    }
-    let source_leaf = |source: &str| match ops.get(source) {
-        Some((ordinal, _, Effect::Leaf(leaf))) => Ok((*ordinal, leaf)),
-        Some(_) => Err(ReplayError::UnsupportedOperation),
-        None => references
-            .get(source)
-            .map(|(ordinal, leaf)| (*ordinal, leaf))
-            .ok_or(ReplayError::MissingSourceOperation),
-    };
-    for (_, _, effect) in ops.values() {
-        if let Effect::Pick(source) = effect {
-            source_leaf(source)?;
-        }
-    }
-    for commit in &chain {
+    for commit in chain {
         for op in &commit.ops {
-            let (ordinal, end, effect) = &ops[op.op_id.as_str()];
-            if !visible(*ordinal, *end) {
+            let (_, end, effect) = &prepared.ops[op.op_id.as_str()];
+            let ordinal = commit.reveal_ordinal;
+            if !visible(ordinal, *end) {
                 hidden_operations += 1;
                 continue;
             }
             if superseded_ops.contains_key(op.op_id.as_str()) {
                 continue;
             }
-            let mut apply = |leaf: &Leaf<'_>, origin| {
+            let mut apply = |leaf: &Leaf<'_>, origin, source: Option<&str>, replacement_index| {
                 if visible(origin, leaf.char_end) {
-                    leaf.apply(commit, &mut entities, &mut entity_names);
+                    if leaf.apply(commit, &mut entities, &mut entity_names) && trace {
+                        origins.push(Origin {
+                            record_kind: if leaf.kind == "ADD_ENTITY" {
+                                "entity"
+                            } else {
+                                "name"
+                            },
+                            record_id: leaf.id.to_owned(),
+                            applied_commit_id: commit.commit_id.clone(),
+                            applied_op_id: op.op_id.clone(),
+                            source_op_id: source.map(str::to_owned),
+                            replacement_index,
+                            evidence: leaf.evidence.clone(),
+                        });
+                    }
                 } else {
                     hidden_operations += 1;
                 }
             };
             match effect {
-                Effect::Leaf(leaf) => apply(leaf, *ordinal),
+                Effect::Leaf(leaf) => apply(leaf, ordinal, None, None),
                 Effect::Pick(source) => {
-                    let (origin, leaf) = source_leaf(source)?;
-                    apply(leaf, origin);
+                    let (origin, leaf) = prepared.source_leaf(source)?;
+                    apply(leaf, origin, Some(source), None);
                 }
-                Effect::Correct(_, leaves) => {
-                    for leaf in leaves {
-                        apply(leaf, *ordinal);
+                Effect::Correct(_, _, leaves) => {
+                    for (index, leaf) in leaves.iter().enumerate() {
+                        apply(leaf, ordinal, None, Some(index));
                     }
                 }
             }
@@ -385,7 +608,7 @@ pub fn replay_json(input: &[u8]) -> Result<Projection, ReplayError> {
             "scope_id": MAIN_SCOPE,
             "scope_kind": "main",
             "parent_scope_id": null,
-            "title": request.main_scope_title,
+            "title": title,
             "status": "active",
             "opened_commit_id": chain[0].commit_id,
             "reveal_ordinal": 0,
@@ -410,10 +633,13 @@ pub fn replay_json(input: &[u8]) -> Result<Projection, ReplayError> {
     });
     state.sort_all_objects();
     let canonical_state = serde_json::to_vec(&state).map_err(|_| ReplayError::EncodingFailed)?;
-    Ok(Projection {
-        state_hash: format!("{:x}", Sha256::digest(&canonical_state)),
-        canonical_state,
-        hidden_operations,
+    Ok(Projected {
+        projection: Projection {
+            state_hash: format!("{:x}", Sha256::digest(&canonical_state)),
+            canonical_state,
+            hidden_operations,
+        },
+        origins,
     })
 }
 
@@ -473,9 +699,12 @@ fn check_numbers(value: &Value) -> Result<(), ReplayError> {
     }
 }
 
-fn ancestor_order(request: &Request) -> Result<Vec<&Commit>, ReplayError> {
+fn ancestor_order<'a>(
+    input: impl IntoIterator<Item = &'a Commit>,
+    tip: &str,
+) -> Result<Vec<&'a Commit>, ReplayError> {
     let mut commits = BTreeMap::new();
-    for commit in &request.commits {
+    for commit in input {
         if commit.commit_id.is_empty() {
             return Err(ReplayError::InvalidInput);
         }
@@ -485,7 +714,13 @@ fn ancestor_order(request: &Request) -> Result<Vec<&Commit>, ReplayError> {
     }
     let mut pending = BTreeMap::new();
     let mut children = BTreeMap::<_, Vec<_>>::new();
-    let mut stack = vec![request.tip_commit_id.as_str()];
+    let mut stack = vec![
+        commits
+            .get(tip)
+            .ok_or(ReplayError::MissingCommit)?
+            .commit_id
+            .as_str(),
+    ];
     let mut ready = Vec::new();
     while let Some(id) = stack.pop() {
         if pending.contains_key(id) {

@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release-native.yml"
+  push:
+    tags: ["v0.0.*"]
   workflow_dispatch:
     inputs:
       version:
-        description: Rust release version (without rust-v)
+        description: Python release version (without v)
         required: true
         type: string
 
@@ -24,15 +26,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Validate the release version
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request'
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TAG" =~ ^v0\.0\.[0-9]+$ ]]
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/rust-v{0}', inputs.version) || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/v{0}', inputs.version) || github.ref }}
           persist-credentials: false
+      - name: Verify Python package versions
+        if: github.event_name != 'pull_request'
+        env:
+          TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+        run: |
+          for file in pyproject.toml rust/crates/kvcs-py/pyproject.toml; do
+            [[ "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$file")" == "${TAG#v}" ]]
+          done
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v1.10.2
@@ -42,14 +52,14 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Verify installed ABI3 wheel
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.version && format('v{0}', inputs.version) || (github.ref_type == 'tag' && github.ref_name) || '' }}
         shell: bash
         run: |
           shopt -s nullglob
           wheels=(dist/kvcs_native-*-cp311-abi3-manylinux_2_28_x86_64.whl)
           [[ ${#wheels[@]} == 1 ]]
-          if [[ -n "$VERSION" ]]; then
-            [[ ${wheels[0]} == "dist/kvcs_native-$VERSION-cp311-abi3-manylinux_2_28_x86_64.whl" ]]
+          if [[ -n "$TAG" ]]; then
+            [[ ${wheels[0]} == "dist/kvcs_native-${TAG#v}-cp311-abi3-manylinux_2_28_x86_64.whl" ]]
           fi
           uv python install 3.11 3.14
           uv build --wheel --out-dir base-dist
@@ -69,7 +79,7 @@ jobs:
 
   publish:
     name: Publish native wheel to PyPI
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v0.0.')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
