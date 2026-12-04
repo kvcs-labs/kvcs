@@ -32,11 +32,13 @@ jobs:
           VERSION=${RELEASE_TAG#rust-v}
           cargo metadata --manifest-path rust/Cargo.toml --locked --no-deps --format-version 1 |
             jq -e --arg version "$VERSION" '
-              (.packages | map(.name) | sort) == ["kvcs-kernel", "kvcs-py", "kvcs-wasm"] and
-              all(.packages[]; .version == $version and .publish == ["crates-io"])
+              [.packages[] | select(.publish != [])] as $published |
+              ($published | map(.name) | sort) == ["kvcs-kernel", "kvcs-py", "kvcs-wasm"] and
+              all($published[]; .version == $version and .publish == ["crates-io"])
             ' >/dev/null
           cargo test --manifest-path rust/Cargo.toml --workspace --locked
-          cargo package --manifest-path rust/Cargo.toml --workspace --locked --registry crates-io
+          cargo package --manifest-path rust/Cargo.toml --locked --registry crates-io \
+            -p kvcs-kernel -p kvcs-py -p kvcs-wasm
 
   publish:
     name: Publish crates.io source packages

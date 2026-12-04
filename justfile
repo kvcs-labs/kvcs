@@ -1,7 +1,7 @@
 # KVCS kernel quality gates. Run via `just check`, never bare tool invocations.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: lint-md lint-py test-py check-rust check-wasm check-native lint-ci
+check: lint-md lint-py test-py check-rust check-wasm check-native check-embedded lint-ci
 
 lint-md:
     markdownlint-cli2 --config .markdownlint-cli2.jsonc
@@ -23,6 +23,9 @@ check-wasm:
 
 check-native:
     bash rust/check-native.sh
+
+check-embedded:
+    bash rust/check-embedded.sh
 
 lint-ci:
     actionlint -color=false

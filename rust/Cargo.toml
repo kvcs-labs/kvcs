@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/kvcs-kernel", "crates/kvcs-py", "crates/kvcs-wasm"]
+members = [
+    "crates/kvcs-kernel",
+    "crates/kvcs-py",
+    "crates/kvcs-wasm",
+    "crates/kvcs-repo",
+    "crates/kvcs-ffi",
+    "crates/kvcs-node",
+]
 resolver = "3"
 
 [workspace.package]
