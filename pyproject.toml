@@ -1,6 +1,6 @@
 [project]
 name = "kvcs"
-version = "0.0.1"
+version = "0.0.2"
 description = "Domain-agnostic Knowledge Version Control System (KVCS) kernel"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,7 +11,8 @@ dependencies = []
 postgres = ["psycopg[binary]>=3.2"]
 mysql = ["pymysql>=1.1"]
 mongo = ["pymongo>=4.10"]
-all = ["psycopg[binary]>=3.2", "pymysql>=1.1", "pymongo>=4.10"]
+neo4j = ["neo4j>=5.27"]
+all = ["psycopg[binary]>=3.2", "pymysql>=1.1", "pymongo>=4.10", "neo4j>=5.27"]
 
 [dependency-groups]
 dev = [

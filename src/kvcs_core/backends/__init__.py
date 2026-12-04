@@ -6,10 +6,13 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from kvcs_core.backends.clickhouse import ClickHouseAuditSink
 from kvcs_core.backends.mongo import MongoLedgerBackend
 from kvcs_core.backends.mysql import MySqlLedgerBackend
+from kvcs_core.backends.neo4j import Neo4jProjectionStore
 from kvcs_core.backends.postgres import PostgresLedgerBackend
 from kvcs_core.backends.sqlite import SqliteLedgerBackend
+from kvcs_core.backends.terminusdb import TerminusDbProjectionStore
 
 
 def require_optional_dependency(package: str, extra: str) -> Any:
@@ -35,9 +38,12 @@ def require_optional_dependency(package: str, extra: str) -> Any:
 
 
 __all__ = [
+    "ClickHouseAuditSink",
     "MongoLedgerBackend",
     "MySqlLedgerBackend",
+    "Neo4jProjectionStore",
     "PostgresLedgerBackend",
     "SqliteLedgerBackend",
+    "TerminusDbProjectionStore",
     "require_optional_dependency",
 ]

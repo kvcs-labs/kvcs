@@ -55,7 +55,7 @@ Schema migrations upgrade older repositories to `KVCS_SCHEMA_VERSION` (`"0.4.0-l
 
 ### HTTP Endpoints
 
-- `GET /healthz`: Returns `200 OK` with `{"status": "ok", "repo_id": ..., "schema_version": ..., "profile_id": ..., "profile_version": ...}`.
+- `GET /healthz`: Returns `200 OK` with `{"status": "ok", "backend_kind": ..., "repo_id": ..., "schema_version": ..., "profile_id": ..., "profile_version": ...}`, where `backend_kind` reports the active `LedgerBackend.backend_kind` (for example `"sqlite"`, `"memory"`, `"postgres"`, `"mysql"`, or `"mongo"`).
 - `POST /rpc`: Accepts JSON-RPC 2.0 request objects (or batch arrays) with `"jsonrpc": "2.0"`, `"id"`, `"method"`, and optional object `"params"`.
 
 ### Registered JSON-RPC Methods
