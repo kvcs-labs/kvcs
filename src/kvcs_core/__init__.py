@@ -14,7 +14,13 @@ from kvcs_core import (
     storage,
     views,
 )
-from kvcs_core.backends import SqliteLedgerBackend, require_optional_dependency
+from kvcs_core.backends import (
+    MongoLedgerBackend,
+    MySqlLedgerBackend,
+    PostgresLedgerBackend,
+    SqliteLedgerBackend,
+    require_optional_dependency,
+)
 from kvcs_core.citations import citation_closure
 from kvcs_core.compression import (
     active_checkpoint_codec,
@@ -246,10 +252,13 @@ __all__ = [
     "MentionView",
     "MigrationReport",
     "MigrationStep",
+    "MongoLedgerBackend",
+    "MySqlLedgerBackend",
     "Ontology",
     "OpKind",
     "OpenAiCompatChatClient",
     "OrdinalHorizonPolicy",
+    "PostgresLedgerBackend",
     "PremiseKind",
     "Profile",
     "ProfileMismatchError",
