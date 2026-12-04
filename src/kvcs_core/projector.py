@@ -18,6 +18,8 @@ from kvcs_core.models import GraphDiff, OpKind
 from kvcs_core.profile import (
     DEFAULT_REGISTRY,
     GENERIC_PROFILE,
+    Horizon,
+    OrdinalHorizonPolicy,
     Profile,
     ProfileRegistry,
     validate_profile_compatibility,
@@ -702,6 +704,7 @@ def _repo_cache_key(
     use_checkpoints: bool,
     profile_id: str,
     profile_version: str,
+    horizon_policy_name: str,
 ) -> tuple[Any, ...]:
     meta = backend.get_meta()
     repo_id = meta.get("repo_id", "")
@@ -721,8 +724,25 @@ def _repo_cache_key(
         use_checkpoints,
         profile_id,
         profile_version,
+        horizon_policy_name,
         ckpt_sig,
     )
+
+
+def _resolve_horizon(
+    chain: Sequence[Mapping[str, Any]],
+    *,
+    max_reveal_ordinal: int | None,
+    max_char_end: int | None,
+) -> Horizon:
+    """Build the active disclosure horizon for the given commit chain."""
+    horizon_ordinal = max_reveal_ordinal
+    if horizon_ordinal is None:
+        horizon_ordinal = max(
+            (int(c["reveal_ordinal"]) for c in chain),
+            default=0,
+        )
+    return Horizon(ordinal=horizon_ordinal, char_end=max_char_end)
 
 
 def project_state_from_conn(
@@ -781,6 +801,7 @@ def project_state_from_conn(
             use_checkpoints=use_checkpoints,
             profile_id=profile.profile_id,
             profile_version=profile.profile_version,
+            horizon_policy_name=profile.horizon_policy.name,
         )
         with _PROJECTION_CACHE_LOCK:
             cached_entry = _PROJECTION_CACHE.get(cache_key)
@@ -800,17 +821,27 @@ def project_state_from_conn(
         for c in chain
         if max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= max_reveal_ordinal
     ]
+    horizon = _resolve_horizon(
+        chain,
+        max_reveal_ordinal=max_reveal_ordinal,
+        max_char_end=max_char_end,
+    )
 
     # Collect superseded op IDs visible inside the current horizon first.
     superseded_ops: dict[str, str] = {}
     for crow in filtered_chain:
         cid = str(crow["commit_id"])
+        r_ord = int(crow["reveal_ordinal"])
         for op_row in backend.list_commit_ops(commit_id=cid):
             if str(op_row["op_kind"]) != OpKind.CORRECT_COMMIT:
                 continue
             ev = op_row["evidence"]
             ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-            if max_char_end is not None and ev_char_end > max_char_end:
+            if not profile.horizon_policy.is_visible(
+                reveal_ordinal=r_ord,
+                char_end=ev_char_end,
+                horizon=horizon,
+            ):
                 continue
             payload = op_row["payload"]
             sup_id = payload.get("superseded_op_id")
@@ -838,6 +869,7 @@ def project_state_from_conn(
     # Load nearest valid OSTRICH/COBRA checkpoint when safe (no char clip or scope filter).
     if (
         use_checkpoints
+        and isinstance(profile.horizon_policy, OrdinalHorizonPolicy)
         and max_char_end is None
         and scope_filter is None
         and not superseded_ops
@@ -875,7 +907,11 @@ def project_state_from_conn(
             payload = dict(row["payload"])
             evidence = dict(row["evidence"])
             ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
-            if max_char_end is not None and ev_char_end > max_char_end:
+            if not profile.horizon_policy.is_visible(
+                reveal_ordinal=r_ord,
+                char_end=ev_char_end,
+                horizon=horizon,
+            ):
                 continue
             if (
                 scope_filter is not None
@@ -1020,6 +1056,11 @@ def project_local_state(
         for c in chain
         if max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= max_reveal_ordinal
     ]
+    horizon = _resolve_horizon(
+        chain,
+        max_reveal_ordinal=max_reveal_ordinal,
+        max_char_end=max_char_end,
+    )
     commit_order = {str(c["commit_id"]): idx for idx, c in enumerate(filtered_chain)}
     commit_ordinal = {str(c["commit_id"]): int(c["reveal_ordinal"]) for c in filtered_chain}
     if not commit_order:
@@ -1032,9 +1073,14 @@ def project_local_state(
         cid = str(row["commit_id"])
         if cid not in commit_order:
             continue
+        r_ord = commit_ordinal[cid]
         ev = row["evidence"]
         ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-        if max_char_end is not None and ev_char_end > max_char_end:
+        if not profile.horizon_policy.is_visible(
+            reveal_ordinal=r_ord,
+            char_end=ev_char_end,
+            horizon=horizon,
+        ):
             continue
         payload = row["payload"]
         sup_id = payload.get("superseded_op_id")
@@ -1138,7 +1184,11 @@ def project_local_state(
         payload = dict(row["payload"])
         evidence = dict(row["evidence"])
         ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
-        if max_char_end is not None and ev_char_end > max_char_end:
+        if not profile.horizon_policy.is_visible(
+            reveal_ordinal=r_ord,
+            char_end=ev_char_end,
+            horizon=horizon,
+        ):
             continue
         if (
             scope_filter is not None

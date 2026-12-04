@@ -65,9 +65,10 @@ Both `profile_id` and `profile_version` must be non-empty strings. Every reposit
 
 ### `HorizonPolicy` (`OrdinalHorizonPolicy`)
 
-`HorizonPolicy` enforces monotonic disclosure ordering at commit time (`validate_commit`) and visibility checks (`is_visible`) against a `Horizon(ordinal, char_end=None)` boundary:
+`HorizonPolicy` enforces monotonic disclosure ordering at commit time (`validate_commit`) and per-operation visibility (`is_visible`) against a `Horizon(ordinal, char_end=None)` boundary. Projection filters commits by ordinal, then calls `is_visible` for each operation with the operation's evidence `char_end` (`0` when the operation has no character evidence):
 
 - `OrdinalHorizonPolicy` requires `ordinal >= parent_ordinal` across all parent commits, and `char_end >= parent_char_end` when `ordinal == parent_ordinal` and both character offsets are present.
+- `OrdinalHorizonPolicy.is_visible` hides operations above the ordinal horizon and, when the horizon has a character ceiling, operations whose evidence `char_end` exceeds it.
 
 ### `AuthorityPolicy` (`SimpleAuthorityPolicy`)
 
