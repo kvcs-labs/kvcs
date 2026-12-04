@@ -246,6 +246,14 @@ class KvcsRpcDispatcher:
         if isinstance(reveal_ordinal, bool) or not isinstance(reveal_ordinal, int):
             raise _InvalidParamsError("'reveal_ordinal' must be an integer")
 
+        reveal_char_end = params.get("reveal_char_end")
+        if reveal_char_end is not None and (
+            isinstance(reveal_char_end, bool)
+            or not isinstance(reveal_char_end, int)
+            or reveal_char_end < 0
+        ):
+            raise _InvalidParamsError("'reveal_char_end' must be null or a non-negative integer")
+
         ckpt_raw = params.get("checkpoint_config")
         ckpt_cfg: CheckpointConfig | None = None
         if ckpt_raw is not None:
@@ -260,7 +268,7 @@ class KvcsRpcDispatcher:
         rec = self._repo.commit(
             message=str(params["message"]),
             reveal_ordinal=reveal_ordinal,
-            reveal_char_end=params.get("reveal_char_end"),
+            reveal_char_end=reveal_char_end,
             stage=str(params.get("stage", CommitStage.STAGE1)),
             author_kind=str(params.get("author_kind", AuthorKind.LLM)),
             author_id=str(params.get("author_id", "worker")),
