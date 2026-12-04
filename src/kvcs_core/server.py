@@ -476,15 +476,16 @@ class KvcsRpcDispatcher:
         t0 = time.monotonic()
         err_code: int | None = None
         try:
-            result = self.dispatch(method, params)
-            if not has_id:
-                return None
-            return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except KeyError:
-            err_code = JSONRPC_METHOD_NOT_FOUND
-            resp = self._error_response(
-                req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
-            )
+            if method not in self._methods:
+                err_code = JSONRPC_METHOD_NOT_FOUND
+                resp = self._error_response(
+                    req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
+                )
+            else:
+                result = self.dispatch(method, params)
+                if not has_id:
+                    return None
+                return {"jsonrpc": "2.0", "id": req_id, "result": result}
         except CommitConflictError as exc:
             err_code = JSONRPC_COMMIT_CONFLICT
             resp = self._error_response(
@@ -497,12 +498,12 @@ class KvcsRpcDispatcher:
                     "actual_head_commit_id": exc.actual_head_commit_id,
                 },
             )
-        except (_InvalidParamsError, TypeError, ValueError) as exc:
-            err_code = JSONRPC_INVALID_PARAMS
-            resp = self._error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
         except (ProfileMismatchError, SchemaMigrationError) as exc:
             err_code = JSONRPC_SERVER_ERROR
             resp = self._error_response(req_id, JSONRPC_SERVER_ERROR, str(exc))
+        except (_InvalidParamsError, TypeError, ValueError) as exc:
+            err_code = JSONRPC_INVALID_PARAMS
+            resp = self._error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
         except Exception as exc:
             err_code = JSONRPC_INTERNAL_ERROR
             resp = self._error_response(
