@@ -286,10 +286,22 @@ _IDENTITY_EPISTEMIC_RANK: dict[str, int] = {
 }
 
 
+def _evidence_is_visible(
+    profile: Profile, horizon: Horizon, reveal_ordinal: int, evidence: Mapping[str, Any]
+) -> bool:
+    char_end = evidence.get("char_end")
+    return profile.horizon_policy.is_visible(
+        reveal_ordinal=reveal_ordinal,
+        char_end=int(char_end) if char_end is not None else 0,
+        horizon=horizon,
+    )
+
+
 def _apply_op(
     state: ProjectedState,
     *,
     profile: Profile,
+    horizon: Horizon,
     backend: LedgerBackend | None = None,
     op_id: str,
     op_kind: str,
@@ -569,19 +581,11 @@ def _apply_op(
             op_dict = backend.get_op(source_op_id)
             if op_dict is not None:
                 c_dict = backend.get_commit_dict(str(op_dict["commit_id"]))
-                src_ord = int(c_dict["reveal_ordinal"]) if c_dict is not None else 0
-                if state.max_reveal_ordinal is None or src_ord <= state.max_reveal_ordinal:
-                    src_record = {
-                        "op_id": str(op_dict["op_id"]),
-                        "op_kind": str(op_dict["op_kind"]),
-                        "scope_id": str(op_dict["scope_id"]),
-                        "target_id": str(op_dict["target_id"]),
-                        "payload": dict(op_dict["payload"]),
-                        "evidence": dict(op_dict["evidence"]),
-                        "commit_id": str(op_dict["commit_id"]),
-                        "reveal_ordinal": src_ord,
-                    }
-        if src_record is not None:
+                if c_dict is not None:
+                    src_record = {**op_dict, "reveal_ordinal": int(c_dict["reveal_ordinal"])}
+        if src_record is not None and _evidence_is_visible(
+            profile, horizon, src_record["reveal_ordinal"], src_record["evidence"]
+        ):
             copied_payload = dict(src_record["payload"])
             copied_payload["inherited_from_op_id"] = source_op_id
             copied_payload["inheritance_kind"] = payload.get("inheritance_kind", "carry_over")
@@ -593,6 +597,7 @@ def _apply_op(
             _apply_op(
                 state,
                 profile=profile,
+                horizon=horizon,
                 backend=backend,
                 op_id=f"{op_id}::pick",
                 op_kind=src_record["op_kind"],
@@ -829,21 +834,22 @@ def project_state_from_conn(
 
     # Collect superseded op IDs visible inside the current horizon first.
     superseded_ops: dict[str, str] = {}
+    has_picks = False
     for crow in filtered_chain:
         cid = str(crow["commit_id"])
         r_ord = int(crow["reveal_ordinal"])
         for op_row in backend.list_commit_ops(commit_id=cid):
+            if str(op_row["op_kind"]) == OpKind.CHERRY_PICK_OP:
+                has_picks = True
             if str(op_row["op_kind"]) != OpKind.CORRECT_COMMIT:
                 continue
-            ev = op_row["evidence"]
-            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-            if not profile.horizon_policy.is_visible(
-                reveal_ordinal=r_ord,
-                char_end=ev_char_end,
-                horizon=horizon,
-            ):
+            if not _evidence_is_visible(profile, horizon, r_ord, op_row["evidence"]):
                 continue
             payload = op_row["payload"]
+            has_picks |= any(
+                rep.get("op_kind") == OpKind.CHERRY_PICK_OP
+                for rep in payload.get("replacement_ops", [])
+            )
             sup_id = payload.get("superseded_op_id")
             if sup_id:
                 superseded_ops[str(sup_id)] = cid
@@ -866,13 +872,15 @@ def project_state_from_conn(
         superseded_ops=superseded_ops,
     )
 
-    # Load nearest valid OSTRICH/COBRA checkpoint when safe (no char clip or scope filter).
+    # A pick's cross-branch source can become visible at a later effective horizon.
+    # Old checkpoints may also contain picks made before source evidence was checked.
     if (
         use_checkpoints
         and isinstance(profile.horizon_policy, OrdinalHorizonPolicy)
         and max_char_end is None
         and scope_filter is None
         and not superseded_ops
+        and not has_picks
         and filtered_chain
     ):
         expected_commit_ids = [str(c["commit_id"]) for c in filtered_chain]
@@ -906,12 +914,7 @@ def project_state_from_conn(
             target_id = str(row["target_id"])
             payload = dict(row["payload"])
             evidence = dict(row["evidence"])
-            ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
-            if not profile.horizon_policy.is_visible(
-                reveal_ordinal=r_ord,
-                char_end=ev_char_end,
-                horizon=horizon,
-            ):
+            if not _evidence_is_visible(profile, horizon, r_ord, evidence):
                 continue
             if (
                 scope_filter is not None
@@ -922,16 +925,20 @@ def project_state_from_conn(
 
             if op_kind == OpKind.CORRECT_COMMIT:
                 for idx_rep, rep in enumerate(payload.get("replacement_ops", [])):
+                    rep_evidence = rep.get("evidence", evidence)
+                    if not _evidence_is_visible(profile, horizon, r_ord, rep_evidence):
+                        continue
                     _apply_op(
                         state,
                         profile=profile,
+                        horizon=horizon,
                         backend=backend,
                         op_id=rep.get("op_id") or f"{op_id}::rep{idx_rep}",
                         op_kind=rep["op_kind"],
                         scope_id=rep.get("scope_id", op_scope),
                         target_id=rep.get("target_id", target_id),
                         payload=rep.get("payload", {}),
-                        evidence=rep.get("evidence", evidence),
+                        evidence=rep_evidence,
                         commit_id=cid,
                         reveal_ordinal=r_ord,
                         op_index=op_index,
@@ -941,6 +948,7 @@ def project_state_from_conn(
             _apply_op(
                 state,
                 profile=profile,
+                horizon=horizon,
                 backend=backend,
                 op_id=op_id,
                 op_kind=op_kind,
@@ -970,7 +978,8 @@ def project_state_from_conn(
             if str(transition.get("assertion_id", "")) in visible_assertions
         ]
     _recompute_clusters(state)
-    if cache_key is not None:
+    # The tip manifest does not cover a pick's cross-branch dependencies.
+    if cache_key is not None and not has_picks:
         item_count = _state_item_count(state)
         if item_count <= _PROJECTION_CACHE_MAX_ITEMS:
             frozen = _freeze_projected_state(state)
@@ -1074,13 +1083,7 @@ def project_local_state(
         if cid not in commit_order:
             continue
         r_ord = commit_ordinal[cid]
-        ev = row["evidence"]
-        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-        if not profile.horizon_policy.is_visible(
-            reveal_ordinal=r_ord,
-            char_end=ev_char_end,
-            horizon=horizon,
-        ):
+        if not _evidence_is_visible(profile, horizon, r_ord, row["evidence"]):
             continue
         payload = row["payload"]
         sup_id = payload.get("superseded_op_id")
@@ -1183,12 +1186,7 @@ def project_local_state(
         target_id = str(row["target_id"])
         payload = dict(row["payload"])
         evidence = dict(row["evidence"])
-        ev_char_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
-        if not profile.horizon_policy.is_visible(
-            reveal_ordinal=r_ord,
-            char_end=ev_char_end,
-            horizon=horizon,
-        ):
+        if not _evidence_is_visible(profile, horizon, r_ord, evidence):
             continue
         if (
             scope_filter is not None
@@ -1198,16 +1196,20 @@ def project_local_state(
             continue
         if op_kind == OpKind.CORRECT_COMMIT:
             for idx_rep, rep in enumerate(payload.get("replacement_ops", [])):
+                rep_evidence = rep.get("evidence", evidence)
+                if not _evidence_is_visible(profile, horizon, r_ord, rep_evidence):
+                    continue
                 _apply_op(
                     state,
                     profile=profile,
+                    horizon=horizon,
                     backend=backend,
                     op_id=rep.get("op_id") or f"{op_id}::rep{idx_rep}",
                     op_kind=rep["op_kind"],
                     scope_id=rep.get("scope_id", op_scope),
                     target_id=rep.get("target_id", target_id),
                     payload=rep.get("payload", {}),
-                    evidence=rep.get("evidence", evidence),
+                    evidence=rep_evidence,
                     commit_id=cid,
                     reveal_ordinal=r_ord,
                     op_index=op_index,
@@ -1216,6 +1218,7 @@ def project_local_state(
         _apply_op(
             state,
             profile=profile,
+            horizon=horizon,
             backend=backend,
             op_id=op_id,
             op_kind=op_kind,

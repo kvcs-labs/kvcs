@@ -549,6 +549,30 @@ def _collect_ancestor_chain_from_maps(
     )
 
 
+def _clip_operation_for_prefix(op: dict[str, Any], max_char_end: int) -> dict[str, Any] | None:
+    def visible(evidence: Mapping[str, Any]) -> bool:
+        end = evidence.get("char_end")
+        return end is None or int(end) <= max_char_end
+
+    evidence = op["evidence"]
+    if not visible(evidence):
+        return None
+    if op["op_kind"] != OpKind.CORRECT_COMMIT:
+        return op
+
+    replacements = []
+    for index, replacement in enumerate(op["payload"].get("replacement_ops", [])):
+        if visible(replacement.get("evidence", evidence)):
+            # Removing an earlier replacement must not renumber generated IDs.
+            replacements.append(
+                {
+                    **replacement,
+                    "op_id": replacement.get("op_id") or f"{op['op_id']}::rep{index}",
+                }
+            )
+    return {**op, "payload": {**op["payload"], "replacement_ops": replacements}}
+
+
 def _build_justifications_for_op(
     op_id: str,
     op_kind: str,
@@ -1056,12 +1080,11 @@ class InMemoryLedgerBackend:
                 forked._commit_parents[cid] = parents
                 kept_ops: list[dict[str, Any]] = []
                 for op in self._commit_ops_by_commit.get(cid, ()):
-                    if max_char_end is not None:
-                        ev = op.get("evidence") or {}
-                        c_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-                        if c_end > max_char_end:
-                            continue
                     copied_op = copy.deepcopy(op)
+                    if max_char_end is not None:
+                        copied_op = _clip_operation_for_prefix(copied_op, max_char_end)
+                        if copied_op is None:
+                            continue
                     kept_ops.append(copied_op)
                     forked._commit_ops_by_id[str(copied_op["op_id"])] = copied_op
                 forked._commit_ops_by_commit[cid] = kept_ops

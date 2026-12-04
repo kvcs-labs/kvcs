@@ -34,11 +34,36 @@ jobs:
         with:
           enable-cache: true
       - name: Ruff check
-        run: uv run --frozen ruff check src tests
+        run: uv run --frozen ruff check src tests rust/tests/check_native.py
       - name: Ruff format check
-        run: uv run --frozen ruff format --check src tests
+        run: uv run --frozen ruff format --check src tests rust/tests/check_native.py
       - name: Pytest
         run: uv run --frozen pytest -q
+      - name: Verify the optional native wheel
+        run: |
+          uv python install 3.11 3.14
+          bash rust/check-native.sh 3.11 3.14
+
+  rust-replay:
+    name: Rust Replay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust quality checks
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --all --check
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --workspace --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install WASM build tools
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install --locked wasm-bindgen-cli --version '=0.2.130'
+      - name: Build and run WASM replay parity tests
+        run: bash rust/check-wasm.sh
 
   actionlint:
     name: Actionlint

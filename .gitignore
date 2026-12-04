@@ -14,3 +14,4 @@ coverage/
 .direnv/
 .envrc.local
 .env
+/rust/target/
