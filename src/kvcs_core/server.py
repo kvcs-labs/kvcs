@@ -150,6 +150,7 @@ class KvcsRpcDispatcher:
             meta = self._repo.meta()
             return {
                 "status": "ok",
+                "backend_kind": self._repo.backend.backend_kind,
                 "repo_id": meta.get("repo_id", ""),
                 "schema_version": meta.get("schema_version", ""),
                 "profile_id": meta.get("profile_id", ""),

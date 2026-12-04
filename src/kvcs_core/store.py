@@ -136,6 +136,7 @@ class KvcsRepository:
             blob_store: Optional :class:`BlobStore` attached to the repository.
             commit_hooks: Optional sequence of :class:`CommitHook` listeners.
             projection_stores: Optional sequence of :class:`GraphProjectionStore` listeners.
+            projection_stores: Optional sequence of :class:`GraphProjectionStore` listeners.
         """
         if isinstance(conn_or_backend, sqlite3.Connection):
             self._backend: LedgerBackend = SqliteLedgerBackend(
@@ -296,6 +297,7 @@ class KvcsRepository:
                 ``profile_version`` and update stored metadata if supported.
             blob_store: Optional :class:`BlobStore` attached to the repository.
             commit_hooks: Optional sequence of :class:`CommitHook` listeners.
+            projection_stores: Optional sequence of :class:`GraphProjectionStore` listeners.
 
         Returns:
             An open :class:`KvcsRepository`.
@@ -378,6 +380,7 @@ class KvcsRepository:
             default_scope_label: Display label for the root ``scope:main`` scope.
             blob_store: Optional :class:`BlobStore` attached to the repository.
             commit_hooks: Optional sequence of :class:`CommitHook` listeners.
+            projection_stores: Optional sequence of :class:`GraphProjectionStore` listeners.
 
         Returns:
             A newly initialized :class:`KvcsRepository`.
@@ -463,6 +466,9 @@ class KvcsRepository:
         allow_version_upgrade: bool = False,
         auto_migrate: bool = False,
         busy_timeout_ms: int = 5000,
+        blob_store: BlobStore | None = None,
+        commit_hooks: Sequence[CommitHook] = (),
+        projection_stores: Sequence[GraphProjectionStore] = (),
     ) -> KvcsRepository:
         """Open an existing KVCS SQLite database with fail-closed profile and schema checks."""
         conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
@@ -480,6 +486,9 @@ class KvcsRepository:
                 profile=profile,
                 registry=registry,
                 allow_version_upgrade=allow_version_upgrade,
+                blob_store=blob_store,
+                commit_hooks=commit_hooks,
+                projection_stores=projection_stores,
             )
         except Exception:
             backend.close()
@@ -498,6 +507,9 @@ class KvcsRepository:
         register_in_registry: bool = False,
         default_scope_label: str = "Main Scope",
         busy_timeout_ms: int = 5000,
+        blob_store: BlobStore | None = None,
+        commit_hooks: Sequence[CommitHook] = (),
+        projection_stores: Sequence[GraphProjectionStore] = (),
     ) -> KvcsRepository:
         """Create and initialize a fresh KVCS SQLite repository with root commit ``c0``."""
         conn = open_kvcs_db(db_path, busy_timeout_ms=busy_timeout_ms)
@@ -513,6 +525,9 @@ class KvcsRepository:
                 registry=registry,
                 register_in_registry=register_in_registry,
                 default_scope_label=default_scope_label,
+                blob_store=blob_store,
+                commit_hooks=commit_hooks,
+                projection_stores=projection_stores,
             )
         except Exception:
             backend.close()

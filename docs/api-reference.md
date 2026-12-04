@@ -1,15 +1,21 @@
 # Public Python API Reference (`kvcs_core`)
 
-Status: **Implemented** · Kernel v0.1.0
+Status: **Implemented** · Kernel v0.0.2
 
 Most kernel entry points are re-exported from `kvcs_core`. Module-qualified imports (such as `kvcs_core.ops`, `kvcs_core.views`, and `kvcs_core.exporters.graphpack`) remain available for explicit namespacing.
 
 ## `kvcs_core.store` — Repository ledger (`KvcsRepository`)
 
-`KvcsRepository` owns SQLite persistence, staging validation, commit sealing, branches, tags, bridge commits, and document retraction purge hooks.
+`KvcsRepository` owns ledger persistence (SQLite by default or any `LedgerBackend`), staging validation, commit sealing, branches, tags, bridge commits, and document retraction purge hooks.
 
-- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope", busy_timeout_ms=5000) -> KvcsRepository`
-- `KvcsRepository.open(db_path, *, profile=None, registry=None, allow_version_upgrade=False, auto_migrate=False, busy_timeout_ms=5000) -> KvcsRepository`
+- `KvcsRepository.init(db_path, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope", busy_timeout_ms=5000, blob_store=None, commit_hooks=(), projection_stores=()) -> KvcsRepository`
+- `KvcsRepository.open(db_path, *, profile=None, registry=None, allow_version_upgrade=False, auto_migrate=False, busy_timeout_ms=5000, blob_store=None, commit_hooks=(), projection_stores=()) -> KvcsRepository`
+- `KvcsRepository.init_backend(backend, *, work_id, edition_key, body_winnow_fingerprint="", profile=None, registry=None, register_in_registry=False, default_scope_label="Main Scope", blob_store=None, commit_hooks=(), projection_stores=()) -> KvcsRepository`
+- `KvcsRepository.from_backend(backend, *, profile=None, registry=None, allow_version_upgrade=False, blob_store=None, commit_hooks=(), projection_stores=()) -> KvcsRepository`
+- `repo.backend -> LedgerBackend`, `repo.blob_store -> BlobStore | None`, `repo.projection_stores -> tuple[GraphProjectionStore, ...]`
+- `repo.register_commit_hook(hook: CommitHook) -> None`
+- `repo.register_projection_store(store: GraphProjectionStore) -> None`
+- `repo.sync_projection_stores(*, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None) -> list[dict[str, Any]]`
 - `repo.close() -> None` (context manager supported via `with KvcsRepository.open(...) as repo:`)
 - `repo.meta() -> dict[str, str]`
 - `repo.head_commit(branch_name="main") -> CommitRecord`
@@ -107,12 +113,38 @@ See [diagnostics.md](diagnostics.md) for the full `VisibilityReasonCode` referen
 
 Traverses `CITES` (or custom predicate) assertions across `document_version_index` while respecting disclosure horizons, `as_of` valid time, and non-terminal epistemic statuses (K-15).
 
-## `kvcs_core.decisions` — Structured probability decisions
+## `kvcs_core.storage` & `kvcs_core.backends` — Pluggable storage and audit sinks
 
+See [backends.md](backends.md) for URI schemes, optional extras, and adapter configuration.
+
+- Protocols & events: `LedgerBackend`, `BlobStore`, `CommitHook`, `CommitEvent`.
+- Built-in stdlib implementations: `SqliteLedgerBackend`, `InMemoryLedgerBackend`, `FileSystemBlobStore`, `InMemoryBlobStore`, `ClickHouseAuditSink`.
+- Optional database adapters: `PostgresLedgerBackend` (`kvcs[postgres]`), `MySqlLedgerBackend` (`kvcs[mysql]`), `MongoLedgerBackend` (`kvcs[mongo]`), plus `require_optional_dependency(package, extra)`.
+- Registry & URI opener: `BackendRegistry`, `DEFAULT_BACKEND_REGISTRY`, `register_backend(scheme, factory, *, replace=False)`, `open_repository(uri_or_path, ...) -> KvcsRepository`.
+
+## `kvcs_core.graph_store` — Read-optimized graph projection stores
+
+See [backends.md](backends.md) for Cypher, WOQL, and in-memory neighbor traversal semantics.
+
+- `GraphProjectionStore`: `@runtime_checkable` protocol defining `sync_projection(...)`, `query_neighbors(...)`, and `close()`.
+- `ProjectionSnapshot`: normalized frozen snapshot (`repo_id`, `rev`, `state_hash`, `scopes`, `entities`, `assertions`, `identity_links`).
+- `extract_projection_snapshot(state_or_view, *, repo_id="", rev="refs/heads/main", state_hash=None) -> ProjectionSnapshot`.
+- Implementations: `InMemoryGraphProjectionStore` (stdlib), `TerminusDbProjectionStore` (stdlib HTTP/WOQL), `Neo4jProjectionStore` (optional `kvcs[neo4j]`).
+
+## `kvcs_core.decisions` — Structured probability decisions and TMS review
+
+See [decisions.md](decisions.md) for protocol details, adapter usage, and K-10 state-card sanitization.
+
+- `DecisionCallable`: `@runtime_checkable` protocol defining `decide(*, state, questions) -> DecisionResult`.
 - `DecisionQuestion(question_id, question_type, instructions, criteria)` (`"noul"` or `"choice"`, `.to_payload()`).
 - `DecisionResult(model, answers, usage, latency_ms=0.0)`.
 - `DecisionClient(*, endpoint, model, api_key=None, api_key_env=None, wire_format="auto", timeout_seconds=60, max_retries=3, bypass_proxy=False)`: `.decide(*, state, questions) -> DecisionResult`.
+- `ChatDecisionAdapter(chat, *, model=None, max_tokens=1024, reasoning_effort=None, system_prompt=None)`: adapts any `LlmChatCallable` (e.g. `OpenAiCompatChatClient`) to `DecisionCallable`.
 - `select_closed_edges(client, *, state, candidates, threshold=0.5, instructions=None, criteria=None) -> list[dict[str, Any]]`.
+- `ReviewVerdict(StrEnum)`: `NEEDS_REVIEW`, `UNAFFECTED`, `INSUFFICIENT_EVIDENCE`.
+- `ReviewEvaluation`: frozen evaluation dataclass (`target_id`, `verdict`, `probabilities`, `cited_evidence_ids`, `candidate_evidence_ids`, `confidence`, `model`, `latency_ms`, `usage`, `.to_dict()`).
+- `evaluate_impact_review(decider, *, target_id, state, candidate_evidence_ids, citation_threshold=0.5, ...) -> ReviewEvaluation`.
+- `evaluate_tms_reviews(repo_or_conn, decider, *, premise_kind, premise_id, rev="refs/heads/main", max_reveal_ordinal=None, as_of=None, threshold=0.5, max_items=None, include_quotes=False) -> list[ReviewEvaluation]`.
 
 ## `kvcs_core.federation` — Cross-repository URI routing
 

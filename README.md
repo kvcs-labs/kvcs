@@ -18,7 +18,8 @@ KVCS compiles evolving knowledge into an immutable SQLite commit DAG of **18 typ
 
 - **Append-only commit DAG:** Corrections append `CORRECT_COMMIT`, `SUPERSEDE_DOCUMENT`, or `TRANSITION_ASSERTION`; history is never mutated in place.
 - **Orthogonal horizon & valid-time projection:** Guarantees byte-identical state for identical visible prefixes (`0.00%` future/stale leaks; `0.014 ms` zero-copy LRU lookup at 100k assertions).
-- **Tiered truth maintenance & epistemic scopes:** Distinguishes `DEPENDS_ON` pruning from `SUPPORTS` `NEEDS_REVIEW` flagging, plus non-destructive `SPLIT_ENTITY` and ATMS-style isolation scopes.
+- **Tiered truth maintenance & epistemic scopes:** Distinguishes `DEPENDS_ON` pruning from `SUPPORTS` `NEEDS_REVIEW` flagging, plus non-destructive `SPLIT_ENTITY`, ATMS-style isolation scopes, and `DecisionCallable` / `evaluate_tms_reviews` judgment adapters.
+- **Zero-dep pluggable storage, graph projections, and audit sinks:** Ships with zero required runtime dependencies (`dependencies = []`) using stdlib SQLite, in-memory, filesystem blob, TerminusDB HTTP/WOQL, and ClickHouse HTTP `JSONEachRow` adapters—plus optional extras (`kvcs[postgres]`, `kvcs[mysql]`, `kvcs[mongo]`, `kvcs[neo4j]`, `kvcs[all]`).
 - **Zero-LLM audit gate:** `run_doctor()` validates DAG acyclicity, manifest digests, cutoff consistency, and explicit rejection counts.
 
 <p align="center">
@@ -33,6 +34,16 @@ just check
 
 uv run python -m kvcs_core init --db /tmp/demo.sqlite --work-id demo --edition-key ed_1
 uv run python -m kvcs_core status --db /tmp/demo.sqlite
+```
+
+Install optional storage or graph extras only when targeting external engines (see [docs/backends.md](docs/backends.md)):
+
+```sh
+pip install "kvcs[postgres]"   # PostgreSQL 19+ ledger
+pip install "kvcs[mysql]"      # MySQL 8.4 ledger
+pip install "kvcs[mongo]"      # MongoDB ledger
+pip install "kvcs[neo4j]"      # Neo4j graph projection store
+pip install "kvcs[all]"        # All optional extras
 ```
 
 Register custom ontologies cleanly from any external domain profile:

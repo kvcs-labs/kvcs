@@ -8,7 +8,6 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from kvcs_core.backends import require_optional_dependency
 from kvcs_core.graph_store import (
     ProjectionSnapshot,
     extract_projection_snapshot,
@@ -360,6 +359,8 @@ class Neo4jProjectionStore:
             )
         if not uri or not str(uri).strip():
             raise ValueError("uri must be non-empty when driver is not supplied")
+        from kvcs_core.backends import require_optional_dependency
+
         neo4j_mod = require_optional_dependency("neo4j", "neo4j")
         active_driver = neo4j_mod.GraphDatabase.driver(str(uri), auth=auth)
         return cls(
