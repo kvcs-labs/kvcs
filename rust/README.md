@@ -11,6 +11,10 @@ ordinal horizon policy, including direct `CHERRY_PICK_OP` and `CORRECT_COMMIT`
 operations over that subset. Other operations and nested picks or corrections
 are rejected even when they are outside the requested horizon.
 
+For on-disk repository access from Bun, Node.js, Java, or Go without Python or
+RPC, see [Embedded Repository](embedded.md). The SQLite repository is a separate
+layer; the replay crate itself still has no runtime I/O.
+
 ## Replay Contract
 
 - `replay_json(&[u8])` accepts UTF-8 JSON with `version: 1`,
@@ -124,6 +128,8 @@ Existing repository, RPC, and CLI projection calls keep their Python implementat
 Run `just check` from the repository root. In addition to Cargo, rustfmt, and
 Clippy, the gate requires Node.js 24, the `wasm32-unknown-unknown` target, and
 `wasm-bindgen` from `wasm-bindgen-cli` at the same version as the binding crate.
+The Linux embedded integration gate also requires Bun, JDK 22 or newer,
+Go, and a C compiler.
 With a rustup-managed toolchain:
 
 ```sh
@@ -159,7 +165,8 @@ On a clean release checkout, verify all source packages without credentials or
 an upload:
 
 ```sh
-cargo package --manifest-path rust/Cargo.toml --workspace --locked --registry crates-io
+cargo package --manifest-path rust/Cargo.toml --locked --registry crates-io \
+  -p kvcs-kernel -p kvcs-py -p kvcs-wasm
 ```
 
 The `.crate` archives are written to `rust/target/package/`. The kernel archive

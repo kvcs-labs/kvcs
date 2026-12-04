@@ -13,6 +13,10 @@ in `rust/Cargo.lock`):
 | sha2         | 0.10    | MIT OR Apache-2.0 | Evidence and state SHA-256   |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 | JavaScript bindings for WASM |
 | pyo3         | 0.30.1  | MIT OR Apache-2.0 | Optional CPython binding     |
+| rusqlite     | 0.43    | MIT               | Embedded SQLite repository   |
+| SQLite       | bundled | Public domain     | Embedded ledger storage      |
+| napi         | 3       | MIT               | Embedded Node-API binding    |
+| napi-derive  | 3       | MIT               | Node-API binding macros      |
 
 ## Development
 
@@ -22,6 +26,7 @@ in `rust/Cargo.lock`):
 | ruff             | >=0.17  | MIT               | lint and format                      |
 | wasm-bindgen-cli | 0.2.130 | MIT OR Apache-2.0 | Generate ESM glue and types for WASM |
 | maturin          | 1.10.2  | MIT OR Apache-2.0 | Build the optional CPython wheel     |
+| napi-build       | 2       | MIT               | Configure the Node-API addon build   |
 
 ## Optional Extras
 

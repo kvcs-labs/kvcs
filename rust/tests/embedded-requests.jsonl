@@ -1,0 +1,12 @@
+{"version":1,"action":{"init":{"root_commit_id":"root","main_scope_title":"Main"}}}
+{"version":1,"action":{"commit":{"branch":"main","expected_head":"root","commit_id":"one","reveal_ordinal":1,"ops":[{"op_id":"entity-op","op_kind":"ADD_ENTITY","scope_id":"scope:main","target_id":"entity:alice","payload":{"entity_type":"PERSON"},"evidence":{"doc_id":"doc:synthetic","block_id":"block:1","char_start":0,"char_end":5,"quote":"Alice","quote_sha256":"3bc51062973c458d5a6f2d8d64a023246354ad7e064b1e4e009ec8a0699a3043"}}]}}}
+{"version":1,"action":{"create_branch":{"branch":"feature","from_branch":"main","rev":"one"}}}
+{"version":1,"action":{"commit":{"branch":"feature","expected_head":"one","commit_id":"two","reveal_ordinal":2,"ops":[{"op_id":"name-op","op_kind":"ADD_NAME","scope_id":"scope:main","target_id":"name:alice","payload":{"entity_id":"entity:alice","display_text":"Alice"},"evidence":{"doc_id":"doc:synthetic","block_id":"block:1","char_start":5,"char_end":10,"quote":"Alice","quote_sha256":"3bc51062973c458d5a6f2d8d64a023246354ad7e064b1e4e009ec8a0699a3043","large_integer":9007199254740993}}]}}}
+{"version":1,"action":{"commit":{"branch":"feature","expected_head":"one","commit_id":"stale","reveal_ordinal":3,"ops":[{"op_kind":"ADD_NAME"}]}}}
+{"version":1,"action":{"head":{"branch":"main"}}}
+{"version":1,"action":{"head":{"branch":"feature"}}}
+{"version":1,"action":{"project":{"branch":"feature","max_char_end":9}}}
+{"version":1,"action":{"project":{"branch":"feature","max_char_end":10}}}
+{"version":1,"action":{"project":{"branch":"feature","rev":"one"}}}
+{"version":1,"action":{"project":{"branch":"feature","max_reveal_ordinal":1}}}
+{"version":1,"action":{"project":{"branch":"main","rev":"two"}}}
