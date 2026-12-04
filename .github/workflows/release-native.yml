@@ -38,7 +38,7 @@ jobs:
           maturin-version: v1.10.2
           target: x86_64
           manylinux: "2_28"
-          args: --release --locked --compatibility pypi --manifest-path rust/crates/kvcs-py/Cargo.toml --out dist -i python3.11
+          args: --release --locked --manifest-path rust/crates/kvcs-py/Cargo.toml --out dist -i python3.11
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Verify installed ABI3 wheel
         env:
