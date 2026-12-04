@@ -1,6 +1,6 @@
 # Pluggable Storage, Graph Projections, and Audit Sinks
 
-Status: **Implemented** · Kernel v0.0.2
+Status: **Implemented** · Kernel v0.0.3
 
 `kvcs_core` keeps `dependencies = []` (zero required runtime dependencies) while decoupling durable ledger persistence, external binary blobs, commit lifecycle hooks, and read-optimized graph projections behind clean Python protocols.
 

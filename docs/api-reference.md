@@ -1,6 +1,6 @@
 # Public Python API Reference (`kvcs_core`)
 
-Status: **Implemented** · Kernel v0.0.2
+Status: **Implemented** · Kernel v0.0.3
 
 Most kernel entry points are re-exported from `kvcs_core`. Module-qualified imports (such as `kvcs_core.ops`, `kvcs_core.views`, and `kvcs_core.exporters.graphpack`) remain available for explicit namespacing.
 

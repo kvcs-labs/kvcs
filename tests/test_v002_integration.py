@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Integration tests for v0.0.2 kernel exports, hook forwarding, and /healthz."""
+"""Integration tests for v0.0.2+ kernel exports, hook forwarding, and /healthz."""
 
 from __future__ import annotations
 
@@ -166,12 +166,12 @@ def test_v002_top_level_and_backend_exports() -> None:
     assert DecisionResult is not None
 
 
-def test_pyproject_v002_metadata_and_zero_runtime_deps() -> None:
-    """pyproject.toml reports version 0.0.2, zero runtime deps, and neo4j optional extra."""
+def test_pyproject_metadata_and_zero_runtime_deps() -> None:
+    """pyproject.toml reports the release version, zero runtime deps, and neo4j optional extra."""
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project = data["project"]
-    assert project["version"] == "0.0.2"
+    assert project["version"] == "0.0.3"
     assert project["dependencies"] == []
     extras = project["optional-dependencies"]
     assert extras["neo4j"] == ["neo4j>=5.27"]

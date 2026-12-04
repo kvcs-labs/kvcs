@@ -1,6 +1,6 @@
 # Decision Protocols, Adapters, and TMS Review Judgment
 
-Status: **Implemented** · Kernel v0.0.2
+Status: **Implemented** · Kernel v0.0.3
 
 `kvcs_core.decisions` provides zero-dependency structured probability evaluation primitives, HTTP and chat-completion adapters, closed candidate edge selection, and tiered Truth Maintenance System (TMS) impact review judgment.
 
