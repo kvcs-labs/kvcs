@@ -222,5 +222,5 @@ See [runtime-and-sdk.md](runtime-and-sdk.md) for Python 3.11+ codec fallback sem
 
 See [runtime-and-sdk.md](runtime-and-sdk.md) for the wire contract and error codes.
 
-- `KvcsRpcDispatcher(repo, *, lock=None)`: `RLock`-guarded JSON-RPC 2.0 dispatcher exposing `meta`, `list_refs`, `list_commits`, `stage_ops`, `commit`, `project_view`, `project_local_state`, `run_doctor`, `explain_visibility`, and zero-LLM `qcce_query`.
+- `KvcsRpcDispatcher(repo, *, lock=None)`: `RLock`-guarded JSON-RPC 2.0 dispatcher exposing `meta`, `list_refs`, `create_branch`, `list_commits`, `stage_ops`, `commit`, `project_view`, `project_local_state`, `run_doctor`, `explain_visibility`, and zero-LLM `qcce_query`.
 - `KvcsHttpServer(ThreadingHTTPServer)` & `create_http_server(repo, host="127.0.0.1", port=0, *, max_request_bytes=16777216) -> KvcsHttpServer`: serves `GET /healthz` and `POST /rpc` with K-10 safe logging.

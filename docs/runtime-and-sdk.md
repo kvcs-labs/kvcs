@@ -64,6 +64,7 @@ Schema migrations upgrade older repositories to `KVCS_SCHEMA_VERSION` (`"0.4.0-l
 | --- | --- | --- | --- |
 | `meta` | — | — | `repo_meta` dictionary |
 | `list_refs` | — | — | Array of `{ref_name, ref_kind, commit_id}` |
+| `create_branch` | `branch_name` | `from_rev` (default `HEAD`) | `{branch_name, ref_name, commit_id}` |
 | `list_commits` | — | `rev`, `max_reveal_ordinal`, `scope_id` | Array of serialized `CommitRecord` objects |
 | `stage_ops` | `ops` | `slot`, `branch_name`, `base_commit_id` | Serialized `StagingResult` |
 | `commit` | `message`, `reveal_ordinal` | `reveal_char_end`, `stage`, `author_kind`, `author_id`, `primary_scope_id`, `branch_name`, `slot`, `extra_parents`, `chapter_boundary`, `checkpoint_config`, `expected_parent_commit_id` | Serialized `CommitRecord` |
