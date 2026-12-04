@@ -79,11 +79,11 @@ class HorizonPolicy(Protocol):
     def is_visible(
         self,
         *,
-        commit_ordinal: int,
-        commit_char_end: int | None,
+        reveal_ordinal: int,
+        char_end: int | None,
         horizon: Horizon,
     ) -> bool:
-        """Return True when a commit is inside *horizon*."""
+        """Return True when an operation is inside *horizon*."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,16 +113,14 @@ class OrdinalHorizonPolicy:
     def is_visible(
         self,
         *,
-        commit_ordinal: int,
-        commit_char_end: int | None,
+        reveal_ordinal: int,
+        char_end: int | None,
         horizon: Horizon,
     ) -> bool:
-        if commit_ordinal > horizon.ordinal:
+        if reveal_ordinal > horizon.ordinal:
             return False
         return not (
-            horizon.char_end is not None
-            and commit_char_end is not None
-            and commit_char_end > horizon.char_end
+            horizon.char_end is not None and char_end is not None and char_end > horizon.char_end
         )
 
 
