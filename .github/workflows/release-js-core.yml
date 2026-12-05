@@ -16,16 +16,21 @@ jobs:
     name: Build and verify package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Verify package name and version
+        id: metadata
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          [[ "$TAG" =~ ^js-v0\.0\.[0-9]+$ ]]
-          jq -e --arg version "${TAG#js-v}" '.name == "@kvcs/core" and .version == $version' bindings/js/package.json
+          [[ "$TAG" =~ ^js-v(0\.0\.[0-9]+)(-retry\.[1-9][0-9]*)?$ ]]
+          version=${BASH_REMATCH[1]}
+          jq -e --arg version "$version" '.name == "@kvcs/core" and .version == $version' bindings/js/package.json
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -38,13 +43,16 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install --locked wasm-bindgen-cli --version '=0.2.130'
       - name: Package and test with Node.js and Bun
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           bash rust/pack-js-core.sh
           bash rust/check-js-core.sh
+          npm publish "./rust/target/js-core/kvcs-core-$VERSION.tgz" --access public --ignore-scripts --dry-run
       - uses: actions/upload-artifact@v7
         with:
           name: js-core-package
-          path: rust/target/js-core/*.tgz
+          path: rust/target/js-core/kvcs-core-${{ steps.metadata.outputs.version }}.tgz
           if-no-files-found: error
 
   publish:
@@ -68,6 +76,9 @@ jobs:
           package-manager-cache: false
       - name: Publish exact archive tested above
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.package.outputs.version }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish "dist/kvcs-core-${TAG#js-v}.tgz" --access public --ignore-scripts
+        run: |
+          archive="./dist/kvcs-core-$VERSION.tgz"
+          test -f "$archive"
+          npm publish "$archive" --access public --ignore-scripts
