@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "kvcs-native"
-version = "0.0.4"
+version = "0.0.5"
 description = "Optional CPython extension for KVCS validation and projection"
 requires-python = ">=3.11"
 license = "Apache-2.0"

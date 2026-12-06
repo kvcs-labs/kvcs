@@ -12,19 +12,18 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+import kvcs_native
+
+from kvcs_core._native_bridge import sync_native_engine
 from kvcs_core.graph_store import GraphProjectionStore
 from kvcs_core.llm_transport import ChatResponse, LlmChatCallable, parse_strict_json_object
-from kvcs_core.models import TERMINAL_EPISTEMIC_STATUSES, GraphDiff, OpKind, PremiseKind
+from kvcs_core.models import TERMINAL_EPISTEMIC_STATUSES, GraphDiff
 from kvcs_core.projector import (
     ProjectedState,
-    collect_ancestor_chain,
-    compute_tms_impact_set,
     diff_states,
-    project_local_state,
     project_state,
-    resolve_revision,
 )
-from kvcs_core.storage import LedgerBackend, _as_backend
+from kvcs_core.storage import _as_backend
 from kvcs_core.views import ProjectedStateView, project_view
 
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
@@ -304,79 +303,119 @@ def compile_rule_ir(
     scope_id: str | None = None,
     seed_fallback: Callable[[str, ProjectedStateView], Sequence[str]] | None = None,
 ) -> QueryIR:
-    """Deterministically compile a natural-language question into a horizon-safe ``QueryIR``.
-
-    Extracts entity seeds by matching visible entity IDs and display names/aliases against
-    *question* without any LLM call. When *as_of* is omitted, extracts the first valid
-    ``YYYY-MM-DD`` date from *question*. If no entity matches directly and *seed_fallback*
-    is provided, invokes *seed_fallback* on the horizon-gated ``ProjectedStateView`` and
-    filters any returned IDs against visible entities.
-
-    Args:
-        question: Natural-language question to compile.
-        repo_or_view: Open ``KvcsRepository``, SQLite connection, ``ProjectedState``, or
-            ``ProjectedStateView``.
-        rev: Git-style ref or commit ID to inspect when projecting.
-        max_reveal_ordinal: Optional disclosure horizon ordinal ceiling.
-        max_char_end: Optional character-offset disclosure horizon ceiling.
-        as_of: Optional explicit valid-time ISO date (``YYYY-MM-DD``).
-        hops: Neighborhood traversal depth around matched seeds.
-        mode: Query mode (``AS_OF``, ``INTERVAL_SOFT``, ``VERSION_DIFF``, ``CAUSAL_IMPACT``).
-        diff_revs: Optional ``(rev_a, rev_b)`` pair for ``VERSION_DIFF``.
-        scope_id: Optional scope filter.
-        seed_fallback: Optional callback invoked only when no direct entity match occurs.
-
-    Returns:
-        A validated ``QueryIR`` containing only horizon-visible seeds and parameters.
-
-    Raises:
-        ValueError: If *question*, *hops*, *mode*, *as_of*, or *diff_revs* is invalid.
-    """
+    """Deterministically compile a natural-language question into a horizon-safe ``QueryIR``."""
     q_text = _require_non_empty_str(question, "question")
     resolved_mode = QueryMode(str(mode))
-    resolved_as_of = (
-        _validate_optional_iso_date(as_of, "as_of")
-        if as_of is not None
-        else _extract_iso_date(q_text)
-    )
+    resolved_as_of = _validate_optional_iso_date(as_of, "as_of") if as_of is not None else None
+    diff_pair = (str(diff_revs[0]), str(diff_revs[1])) if diff_revs is not None else None
 
+    if isinstance(repo_or_view, ProjectedState) and repo_or_view._native is not None:
+        raw_ir = kvcs_native.qcce_compile_ir_from_state_native(
+            repo_or_view._native,
+            q_text,
+            as_of=resolved_as_of,
+            hops=hops,
+            mode=str(resolved_mode),
+            diff_revs=diff_pair,
+            max_reveal_ordinal=max_reveal_ordinal,
+            max_char_end=max_char_end,
+            scope_id=scope_id,
+        )
+        matched_entities = list(raw_ir["seed_entities"])
+        if not matched_entities and seed_fallback is not None:
+            view = ProjectedStateView.from_projected_state(repo_or_view)
+            for cand in seed_fallback(q_text, view):
+                cid = str(cand)
+                if cid in view.entities:
+                    matched_entities.append(cid)
+        return QueryIR(
+            question=q_text,
+            seed_entities=tuple(sorted(set(matched_entities))),
+            predicates=tuple(raw_ir["predicates"]),
+            as_of=raw_ir["as_of"],
+            hops=hops,
+            mode=resolved_mode,
+            diff_revs=diff_revs,
+            max_reveal_ordinal=max_reveal_ordinal,
+            max_char_end=max_char_end,
+            scope_id=scope_id,
+        )
+
+    if not isinstance(repo_or_view, (ProjectedState, ProjectedStateView)):
+        backend = _as_backend(repo_or_view)
+        tip_commit_id = backend.resolve_revision(rev)
+        engine = sync_native_engine(backend)
+        raw_ir = engine.qcce_compile_ir(
+            q_text,
+            rev=tip_commit_id,
+            max_reveal_ordinal=max_reveal_ordinal,
+            max_char_end=max_char_end,
+            as_of=resolved_as_of,
+            hops=hops,
+            mode=str(resolved_mode),
+            diff_revs=diff_pair,
+            scope_id=scope_id,
+        )
+        matched_entities = list(raw_ir["seed_entities"])
+        if not matched_entities and seed_fallback is not None:
+            view = _resolve_view(
+                repo_or_view,
+                rev=rev,
+                max_reveal_ordinal=max_reveal_ordinal,
+                max_char_end=max_char_end,
+                as_of=raw_ir["as_of"],
+                mode=resolved_mode,
+                scope_id=scope_id,
+            )
+            for cand in seed_fallback(q_text, view):
+                cid = str(cand)
+                if cid in view.entities:
+                    matched_entities.append(cid)
+        return QueryIR(
+            question=q_text,
+            seed_entities=tuple(sorted(set(matched_entities))),
+            predicates=tuple(raw_ir["predicates"]),
+            as_of=raw_ir["as_of"],
+            hops=hops,
+            mode=resolved_mode,
+            diff_revs=diff_revs,
+            max_reveal_ordinal=max_reveal_ordinal,
+            max_char_end=max_char_end,
+            scope_id=scope_id,
+        )
+
+    final_as_of = resolved_as_of if resolved_as_of is not None else _extract_iso_date(q_text)
     view = _resolve_view(
         repo_or_view,
         rev=rev,
         max_reveal_ordinal=max_reveal_ordinal,
         max_char_end=max_char_end,
-        as_of=resolved_as_of,
+        as_of=final_as_of,
         mode=resolved_mode,
         scope_id=scope_id,
     )
-
     q_lower = q_text.casefold()
-    matched_entities: set[str] = set()
-    for eid in sorted(view.entities):
-        if _matches_label(eid, q_lower):
-            matched_entities.add(eid)
-
+    matched_entities_set: set[str] = {
+        eid for eid in sorted(view.entities) if _matches_label(eid, q_lower)
+    }
     for name in sorted(view.entity_names.values(), key=lambda n: (n.entity_id, n.name_id)):
         if name.entity_id in view.entities and _matches_label(name.display_text, q_lower):
-            matched_entities.add(name.entity_id)
-
-    if not matched_entities and seed_fallback is not None:
-        for candidate_id in seed_fallback(q_text, view):
-            cid = str(candidate_id)
+            matched_entities_set.add(name.entity_id)
+    if not matched_entities_set and seed_fallback is not None:
+        for cand in seed_fallback(q_text, view):
+            cid = str(cand)
             if cid in view.entities:
-                matched_entities.add(cid)
-
-    candidate_predicates = {a.predicate for a in view.assertions.values()}
-    matched_predicates: set[str] = set()
-    for pred in sorted(candidate_predicates):
-        if _matches_label(pred, q_lower) or _matches_label(pred.replace("_", " "), q_lower):
-            matched_predicates.add(pred)
-
+                matched_entities_set.add(cid)
+    matched_predicates = {
+        pred
+        for pred in sorted({a.predicate for a in view.assertions.values()})
+        if _matches_label(pred, q_lower) or _matches_label(pred.replace("_", " "), q_lower)
+    }
     return QueryIR(
         question=q_text,
-        seed_entities=tuple(sorted(matched_entities)),
+        seed_entities=tuple(sorted(matched_entities_set)),
         predicates=tuple(sorted(matched_predicates)),
-        as_of=resolved_as_of,
+        as_of=final_as_of,
         hops=hops,
         mode=resolved_mode,
         diff_revs=diff_revs,
@@ -384,223 +423,6 @@ def compile_rule_ir(
         max_char_end=max_char_end,
         scope_id=scope_id,
     )
-
-
-def _discover_local_targets(
-    backend: LedgerBackend,
-    *,
-    rev: str,
-    ir: QueryIR,
-) -> tuple[set[str], set[str], set[str], dict[str, int]]:
-    """Discover horizon-safe local entity, assertion, and document IDs around ``ir.seed_entities``.
-
-    Complexity:
-        Time: O(|visible_assertion_ops| * ir.hops + |visible_doc_ops|) scan over
-            horizon-admissible commits; Space: O(|discovered_entities| + |discovered_assertions|).
-    """
-    tip_commit_id = resolve_revision(backend, rev)
-    chain = collect_ancestor_chain(backend, tip_commit_id)
-    filtered_chain = [
-        c
-        for c in chain
-        if ir.max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= ir.max_reveal_ordinal
-    ]
-    allowed_commits = {str(c["commit_id"]) for c in filtered_chain}
-    if not allowed_commits:
-        return set(ir.seed_entities), set(), set(), {}
-
-    superseded_op_ids: set[str] = set()
-    correct_rows = backend.list_commit_ops(op_kind=OpKind.CORRECT_COMMIT)
-    visible_correct_rows: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
-    for row in correct_rows:
-        if str(row["commit_id"]) not in allowed_commits:
-            continue
-        ev = row["evidence"]
-        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-        if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
-            continue
-        pl = row["payload"]
-        sup_id = pl.get("superseded_op_id")
-        if sup_id:
-            superseded_op_ids.add(str(sup_id))
-        visible_correct_rows.append(
-            (str(row["op_id"]), str(row["scope_id"]), str(row["target_id"]), pl, ev)
-        )
-
-    assertions_index: list[tuple[str, str, str, str, str | None]] = []
-    seen_assertion_op: set[tuple[str, str]] = set()
-    doc_ids: set[str] = set()
-    link_payloads: list[dict[str, Any]] = []
-
-    def _record_assertion_candidate(
-        op_id: str,
-        op_scope: str,
-        target_id: str,
-        payload: Mapping[str, Any],
-        evidence: Mapping[str, Any],
-    ) -> None:
-        if ir.scope_id is not None and op_scope != ir.scope_id:
-            return
-        ev_c_end = int(evidence["char_end"]) if evidence.get("char_end") is not None else 0
-        if ir.max_char_end is not None and ev_c_end > ir.max_char_end:
-            return
-        aid = str(payload.get("assertion_id") or target_id)
-        subj = str(payload.get("subject_id") or "")
-        obj = str(payload.get("object_ref") or "")
-        ev_doc = str(evidence.get("doc_id") or "") or None
-        key = (op_id, aid)
-        if key not in seen_assertion_op:
-            seen_assertion_op.add(key)
-            assertions_index.append((aid, subj, obj, op_id, ev_doc))
-
-    for row in backend.list_commit_ops(
-        op_kind=(
-            OpKind.ADD_ASSERTION,
-            OpKind.LINK_IDENTITY,
-            OpKind.RETRACT_DOCUMENT,
-            OpKind.SUPERSEDE_DOCUMENT,
-            OpKind.REGISTER_DOCUMENT,
-        )
-    ):
-        cid = str(row["commit_id"])
-        if cid not in allowed_commits:
-            continue
-        op_id = str(row["op_id"])
-        if op_id in superseded_op_ids:
-            continue
-        ev = row["evidence"]
-        ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-        if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
-            continue
-        op_kind = str(row["op_kind"])
-        op_scope = str(row["scope_id"])
-        pl = row["payload"]
-        if op_kind == OpKind.ADD_ASSERTION:
-            _record_assertion_candidate(op_id, op_scope, str(row["target_id"]), pl, ev)
-        elif op_kind == OpKind.LINK_IDENTITY:
-            link_payloads.append(pl)
-        elif op_kind in (OpKind.RETRACT_DOCUMENT, OpKind.SUPERSEDE_DOCUMENT):
-            if ir.scope_id is None or op_scope == ir.scope_id:
-                doc_val = str(pl.get("doc_id") or row["target_id"] or "")
-                if doc_val:
-                    doc_ids.add(doc_val)
-        elif op_kind == OpKind.REGISTER_DOCUMENT:
-            doc_val = str(pl.get("doc_id") or row["target_id"] or "")
-            if doc_val and (doc_val in ir.seed_entities):
-                doc_ids.add(doc_val)
-
-    for base_op_id, base_scope, base_target, pl, base_ev in visible_correct_rows:
-        for idx_rep, rep in enumerate(pl.get("replacement_ops", [])):
-            if str(rep.get("op_kind")) == OpKind.ADD_ASSERTION:
-                _record_assertion_candidate(
-                    str(rep.get("op_id") or f"{base_op_id}::rep{idx_rep}"),
-                    str(rep.get("scope_id") or base_scope),
-                    str(rep.get("target_id") or base_target),
-                    rep.get("payload", {}),
-                    rep.get("evidence", base_ev),
-                )
-
-    seed_set = set(ir.seed_entities)
-    # Include SAME_AS identity peers of seeds so aliases/clustered entities expand together.
-    for pl in link_payloads:
-        if pl.get("relation") == "SAME_AS" and not pl.get("frame_id"):
-            left_id = str(pl.get("left_id") or "")
-            right_id = str(pl.get("right_id") or "")
-            if left_id in seed_set or right_id in seed_set:
-                if left_id:
-                    seed_set.add(left_id)
-                if right_id:
-                    seed_set.add(right_id)
-
-    discovered_entities: set[str] = set(seed_set)
-    discovered_assertions: set[str] = set()
-    hop_distances: dict[str, int] = {}
-    frontier: set[str] = set(seed_set)
-
-    if ir.hops == 0:
-        for aid, subj, obj, _op_id, ev_doc in assertions_index:
-            if subj in seed_set:
-                discovered_assertions.add(aid)
-                hop_distances.setdefault(aid, 0)
-                if obj:
-                    discovered_entities.add(obj)
-                if ev_doc:
-                    doc_ids.add(ev_doc)
-    else:
-        for hop_idx in range(ir.hops):
-            if not frontier:
-                break
-            next_frontier: set[str] = set()
-            for aid, subj, obj, _op_id, ev_doc in assertions_index:
-                if subj in frontier or obj in frontier:
-                    discovered_assertions.add(aid)
-                    hop_distances.setdefault(aid, hop_idx)
-                    if subj and subj not in discovered_entities:
-                        next_frontier.add(subj)
-                        discovered_entities.add(subj)
-                    if obj and obj not in discovered_entities:
-                        next_frontier.add(obj)
-                        discovered_entities.add(obj)
-                    if ev_doc:
-                        doc_ids.add(ev_doc)
-            frontier = next_frontier
-
-    if ir.mode == QueryMode.CAUSAL_IMPACT and discovered_assertions:
-        # Follow downstream TMS justification edges within the allowed commit horizon.
-        tms_queue = list(sorted(discovered_assertions))
-        seen_tms = set(tms_queue)
-        while tms_queue:
-            curr_aid = tms_queue.pop(0)
-            impact = compute_tms_impact_set(
-                backend,
-                premise_kind=PremiseKind.ASSERTION,
-                premise_id=curr_aid,
-                max_reveal_ordinal=ir.max_reveal_ordinal,
-                rev=rev,
-                as_of=None if ir.mode == QueryMode.INTERVAL_SOFT else ir.as_of,
-                policy="tiered",
-            )
-            for derived_aid in impact["affected_assertion_ids"]:
-                if derived_aid not in seen_tms:
-                    seen_tms.add(derived_aid)
-                    discovered_assertions.add(derived_aid)
-                    tms_queue.append(derived_aid)
-        for aid, subj, obj, _op_id, ev_doc in assertions_index:
-            if aid in discovered_assertions:
-                if subj:
-                    discovered_entities.add(subj)
-                if obj:
-                    discovered_entities.add(obj)
-                if ev_doc:
-                    doc_ids.add(ev_doc)
-
-    # Also ensure any subject/object that might be a document has its registration loaded.
-    doc_ids.update(discovered_entities)
-    return discovered_entities, discovered_assertions, doc_ids, hop_distances
-
-
-def _entity_label_map(state: ProjectedState) -> dict[str, str]:
-    """Build a deterministic display-label lookup from projected ``entity_names``."""
-    preferred_rank = {"canonical": 0, "primary": 1, "name": 2, "alias": 3}
-    best: dict[str, tuple[int, str, str]] = {}
-    for nid, rec in state.entity_names.items():
-        eid = str(rec.get("entity_id") or "")
-        text = str(rec.get("display_text") or "").strip()
-        if not eid or not text:
-            continue
-        kind = str(rec.get("name_kind") or "alias").lower()
-        rank = preferred_rank.get(kind, 9)
-        cand = (rank, nid, text)
-        if eid not in best or cand < best[eid]:
-            best[eid] = cand
-    return {eid: val[2] for eid, val in best.items()}
-
-
-def _supersession_applies(edge: Mapping[str, Any], as_of: str | None) -> bool:
-    if as_of is None:
-        return True
-    eff = edge.get("effective_from")
-    return eff is None or as_of >= str(eff)
 
 
 def build_closure_bundle(
@@ -612,197 +434,87 @@ def build_closure_bundle(
     include_review_flagged: bool = True,
     graph_store: GraphProjectionStore | None = None,
 ) -> EvidenceBundle:
-    """Build a deterministic, TMS-checked, horizon-safe ``EvidenceBundle`` for *ir*.
-
-    Uses ``project_local_state`` when ``ir.seed_entities`` is non-empty and ``project_state``
-    otherwise. When *graph_store* is supplied and ``ir.seed_entities`` is non-empty, queries
-    ``graph_store.query_neighbors(...)`` to pre-narrow/validate candidate assertions while
-    preserving identical ledger horizon (``max_reveal_ordinal`` and ``max_char_end``) and TMS
-    safety guarantees. Checks ``compute_tms_impact_set`` against visible terminal assertions,
-    retracted document versions, and superseded document versions so ``INVALIDATED`` and
-    terminal assertions are excluded (recorded in ``superseded_ids``) while
-    ``SUPPORTS``/``ASSUMES``-derived assertions carry ``needs_review=True``.
-
-    Args:
-        repo_or_conn: Open ``KvcsRepository`` or SQLite connection.
-        ir: Compiled ``QueryIR`` specifying seeds, predicates, horizon, and mode.
-        rev: Git-style ref or commit ID to project.
-        max_items: Maximum number of items retained after deterministic sorting.
-        include_review_flagged: When ``False``, excludes ``needs_review`` items from
-            the returned ``items`` tuple.
-        graph_store: Optional :class:`GraphProjectionStore` used to pre-narrow/validate
-            multi-hop neighborhood candidates around ``ir.seed_entities``.
-
-    Returns:
-        An immutable, deterministically ordered ``EvidenceBundle``.
-
-    Raises:
-        TypeError: If *graph_store* is supplied and does not implement
-            :class:`GraphProjectionStore`.
-        ValueError: If ``max_items < 0`` or revision/horizon inputs are invalid.
-    """
+    """Build a deterministic, TMS-checked, horizon-safe ``EvidenceBundle`` via Rust."""
     _require_non_negative_int(max_items, "max_items")
     if graph_store is not None and not isinstance(graph_store, GraphProjectionStore):
         raise TypeError(
             f"graph_store must implement GraphProjectionStore, got {type(graph_store)!r}"
         )
     backend = _as_backend(repo_or_conn)
-    proj_as_of = None if ir.mode == QueryMode.INTERVAL_SOFT else ir.as_of
+    tip_commit_id = backend.resolve_revision(rev)
+    engine = sync_native_engine(backend)
 
-    hop_distances: dict[str, int] = {}
+    ir_payload = {
+        "question": ir.question,
+        "seed_entities": list(ir.seed_entities),
+        "predicates": list(ir.predicates),
+        "as_of": ir.as_of,
+        "hops": ir.hops,
+        "mode": str(ir.mode),
+        "diff_revs": list(ir.diff_revs) if ir.diff_revs is not None else None,
+        "max_reveal_ordinal": ir.max_reveal_ordinal,
+        "max_char_end": ir.max_char_end,
+        "scope_id": ir.scope_id,
+    }
+
     candidate_aids_filter: set[str] | None = None
-    if ir.seed_entities:
-        ent_ids, asrt_ids, doc_ids, hop_distances = _discover_local_targets(backend, rev=rev, ir=ir)
-        if graph_store is not None:
-            repo_id = str(backend.get_meta().get("repo_id") or "")
-            neighbors = graph_store.query_neighbors(
-                ir.seed_entities,
-                hops=ir.hops,
-                predicates=ir.predicates or None,
-                max_reveal_ordinal=ir.max_reveal_ordinal,
-                scope_id=ir.scope_id,
-                repo_id=repo_id,
-            )
-            if neighbors and ir.mode != QueryMode.CAUSAL_IMPACT:
-                candidate_aids_filter = {
-                    str(item["assertion_id"]) for item in neighbors if item.get("assertion_id")
-                }
-        state = project_local_state(
-            repo_or_conn,
-            entity_ids=sorted(ent_ids),
-            assertion_ids=sorted(asrt_ids),
-            doc_ids=sorted(doc_ids),
-            rev=rev,
+    if graph_store is not None and ir.seed_entities:
+        repo_id = str(backend.get_meta().get("repo_id") or "")
+        neighbors = graph_store.query_neighbors(
+            ir.seed_entities,
+            hops=ir.hops,
+            predicates=ir.predicates or None,
             max_reveal_ordinal=ir.max_reveal_ordinal,
-            max_char_end=ir.max_char_end,
-            as_of=proj_as_of,
-            scope_filter=ir.scope_id,
+            scope_id=ir.scope_id,
+            repo_id=repo_id,
         )
-    else:
-        state = project_state(
-            repo_or_conn,
-            rev=rev,
-            max_reveal_ordinal=ir.max_reveal_ordinal,
-            max_char_end=ir.max_char_end,
-            as_of=proj_as_of,
-            scope_filter=ir.scope_id,
-        )
+        if neighbors and ir.mode != QueryMode.CAUSAL_IMPACT:
+            candidate_aids_filter = {
+                str(item["assertion_id"]) for item in neighbors if item.get("assertion_id")
+            }
 
-    terminal_aids = {
-        aid
-        for aid, rec in state.assertions.items()
-        if str(rec.get("epistemic_status") or "") in _TERMINAL_STATUS_STRINGS
-    }
-    extra_terminal_aids: set[str] = set()
-    if ir.seed_entities:
-        tip_commit_id = resolve_revision(backend, rev)
-        chain = collect_ancestor_chain(backend, tip_commit_id)
-        allowed_commits = {
-            str(c["commit_id"])
-            for c in chain
-            if ir.max_reveal_ordinal is None or int(c["reveal_ordinal"]) <= ir.max_reveal_ordinal
-        }
-        for row in backend.list_commit_ops(op_kind=OpKind.TRANSITION_ASSERTION):
-            if str(row["commit_id"]) not in allowed_commits:
-                continue
-            if str(row["op_id"]) in state.superseded_ops:
-                continue
-            if ir.scope_id is not None and str(row["scope_id"]) != ir.scope_id:
-                continue
-            ev = row["evidence"]
-            ev_char_end = int(ev["char_end"]) if ev.get("char_end") is not None else 0
-            if ir.max_char_end is not None and ev_char_end > ir.max_char_end:
-                continue
-            pl = row["payload"]
-            if str(pl.get("to_status") or "") in _TERMINAL_STATUS_STRINGS:
-                extra_terminal_aids.add(str(pl.get("assertion_id") or row["target_id"]))
+    rust_max_items = 10_000 if candidate_aids_filter is not None else max_items
+    raw_bundle = engine.qcce_build_closure(
+        ir_payload,
+        rev=tip_commit_id,
+        max_items=rust_max_items,
+        include_review_flagged=include_review_flagged,
+    )
 
-    retracted_vkeys = set(state.document_retractions.keys())
-    superseded_vkeys = {
-        str(edge["from_version_key"])
-        for edge in state.document_supersessions
-        if _supersession_applies(edge, proj_as_of)
-    }
-
-    tms_premises: list[tuple[str, str]] = [
-        (str(PremiseKind.ASSERTION), aid) for aid in sorted(terminal_aids | extra_terminal_aids)
-    ]
-    for vkey in sorted(retracted_vkeys | superseded_vkeys):
-        tms_premises.append((str(PremiseKind.DOCUMENT_VERSION), vkey))
-    for ret in sorted(state.document_retractions.values(), key=lambda r: str(r["version_key"])):
-        doc_id = str(ret.get("doc_id") or "")
-        if doc_id and doc_id not in state.documents:
-            tms_premises.append((str(PremiseKind.DOCUMENT_VERSION), doc_id))
-
-    invalidated_ids: set[str] = set(terminal_aids)
-    review_reasons_map: dict[str, list[str]] = {}
-
-    for pkind, pid in tms_premises:
-        impact = compute_tms_impact_set(
-            repo_or_conn,
-            premise_kind=pkind,
-            premise_id=pid,
-            max_reveal_ordinal=ir.max_reveal_ordinal,
-            rev=rev,
-            as_of=proj_as_of,
-            policy="tiered",
-        )
-        for aid in impact["invalidated_assertion_ids"]:
-            if aid in state.assertions:
-                invalidated_ids.add(aid)
-        for r_item in impact["review_items"]:
-            aid = str(r_item["assertion_id"])
-            if aid in state.assertions and r_item.get("severity") == "NEEDS_REVIEW":
-                reason = f"{pkind}:{pid}"
-                reasons = review_reasons_map.setdefault(aid, [])
-                if reason not in reasons:
-                    reasons.append(reason)
-
-    predicate_filter = set(ir.predicates)
-    label_map = _entity_label_map(state)
-    candidate_items: list[ClosureEvidenceItem] = []
-
-    for aid, rec in state.assertions.items():
-        if aid in invalidated_ids:
-            continue
+    items_list: list[ClosureEvidenceItem] = []
+    for raw_item in raw_bundle["items"]:
+        aid = str(raw_item["assertion_id"])
         if candidate_aids_filter is not None and aid not in candidate_aids_filter:
             continue
-        pred = str(rec.get("predicate") or "")
-        if predicate_filter and pred not in predicate_filter:
-            continue
-        reasons = tuple(sorted(review_reasons_map.get(aid, ())))
-        needs_review = bool(reasons)
-        if needs_review and not include_review_flagged:
-            continue
-        subj_id = str(rec.get("subject_id") or "")
-        obj_ref = str(rec.get("object_ref") or "")
-        candidate_items.append(
+        items_list.append(
             ClosureEvidenceItem(
                 assertion_id=aid,
-                scope_id=str(rec.get("scope_id") or "scope:main"),
-                subject_id=subj_id,
-                predicate=pred,
-                object_ref=obj_ref,
-                epistemic_status=str(rec.get("epistemic_status") or ""),
-                reveal_ordinal=int(rec.get("reveal_ordinal", 0)),
-                commit_id=str(rec.get("commit_id") or ""),
-                evidence=_freeze_value(rec.get("evidence") or {}),
-                effective_from=rec.get("effective_from"),
-                effective_to=rec.get("effective_to"),
-                needs_review=needs_review,
-                review_reasons=reasons,
-                subject_label=label_map.get(subj_id),
-                object_label=label_map.get(obj_ref),
-                hop_distance=hop_distances.get(aid, 0),
+                scope_id=str(raw_item["scope_id"]),
+                subject_id=str(raw_item["subject_id"]),
+                predicate=str(raw_item["predicate"]),
+                object_ref=str(raw_item["object_ref"]),
+                epistemic_status=str(raw_item["epistemic_status"]),
+                reveal_ordinal=int(raw_item["reveal_ordinal"]),
+                commit_id=str(raw_item["commit_id"]),
+                evidence=_freeze_value(raw_item.get("evidence") or {}),
+                effective_from=raw_item.get("effective_from"),
+                effective_to=raw_item.get("effective_to"),
+                needs_review=bool(raw_item.get("needs_review", False)),
+                review_reasons=tuple(raw_item.get("review_reasons", ())),
+                subject_label=raw_item.get("subject_label"),
+                object_label=raw_item.get("object_label"),
+                hop_distance=int(raw_item.get("hop_distance", 0)),
             )
         )
+        if len(items_list) >= max_items:
+            break
 
-    candidate_items.sort(key=lambda item: (item.reveal_ordinal, item.commit_id, item.assertion_id))
-    kept_items = tuple(candidate_items[:max_items])
+    kept_items = tuple(items_list)
     review_flagged_ids = tuple(item.assertion_id for item in kept_items if item.needs_review)
 
     graph_diff: GraphDiff | None = None
     if ir.mode == QueryMode.VERSION_DIFF and ir.diff_revs is not None:
+        proj_as_of = None if ir.mode == QueryMode.INTERVAL_SOFT else ir.as_of
         rev_a, rev_b = ir.diff_revs
         state_a = project_state(
             repo_or_conn,
@@ -825,8 +537,8 @@ def build_closure_bundle(
     return EvidenceBundle(
         items=kept_items,
         review_flagged_ids=review_flagged_ids,
-        superseded_ids=tuple(sorted(invalidated_ids)),
-        state_hash=state.state_hash(),
+        superseded_ids=tuple(raw_bundle["superseded_ids"]),
+        state_hash=str(raw_bundle["state_hash"]),
         diff=graph_diff,
     )
 

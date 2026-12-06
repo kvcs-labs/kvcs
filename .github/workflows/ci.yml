@@ -39,7 +39,7 @@ jobs:
         run: uv run --frozen ruff format --check src tests rust/tests/check_native.py
       - name: Pytest
         run: uv run --frozen pytest -q
-      - name: Verify the optional native wheel
+      - name: Verify the native wheel
         run: |
           uv python install 3.11 3.14
           bash rust/check-native.sh 3.11 3.14
