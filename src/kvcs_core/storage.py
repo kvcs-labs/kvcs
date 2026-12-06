@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from kvcs_core.ids import canonical_json, document_version_key, new_ulid, sha256_hex
+from kvcs_core.ids import canonical_json, document_version_key, new_ulid
 from kvcs_core.models import (
     AuthorKind,
     CommitRecord,
@@ -58,6 +58,8 @@ def compute_manifest_hash(
     Returns:
         Hex-encoded SHA-256 digest of the canonical commit manifest.
     """
+    import kvcs_native
+
     canonical_ops = [
         {
             "op_id": str(op["op_id"]),
@@ -69,17 +71,16 @@ def compute_manifest_hash(
         }
         for op in ops
     ]
-    manifest = {
-        "repo_id": repo_id,
-        "branch_name": branch_name,
-        "primary_scope_id": primary_scope_id,
-        "reveal_ordinal": reveal_ordinal,
-        "reveal_char_end": reveal_char_end,
-        "stage": stage,
-        "parent_ids": list(parent_ids),
-        "ops": canonical_ops,
-    }
-    return sha256_hex(canonical_json(manifest))
+    return kvcs_native.compute_manifest_hash_native(
+        repo_id,
+        branch_name,
+        primary_scope_id,
+        reveal_ordinal,
+        reveal_char_end,
+        stage,
+        list(parent_ids),
+        canonical_ops,
+    )
 
 
 class CommitConflictError(RuntimeError):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke-test installed Python wheels without importing from the checkout."""
+"""Smoke-test installed compiled kvcs wheel (mandatory Rust PyO3 extension) without checkout."""
 
 import json
 import sys
@@ -8,7 +8,13 @@ from hashlib import sha256
 from importlib import metadata, util
 from pathlib import Path
 
-from kvcs_core import InMemoryLedgerBackend, KvcsRepository, project_state
+from kvcs_core import (
+    InMemoryLedgerBackend,
+    KvcsRepository,
+    compute_tms_impact_set,
+    project_state,
+    run_doctor,
+)
 from kvcs_core.core import (
     AddEntity,
     AddName,
@@ -20,23 +26,8 @@ from kvcs_core.core import (
     validate_commit,
 )
 from kvcs_core.core import project as project_snapshot
-from kvcs_core.native import NativeReplayError, NativeReplayUnavailableError, replay_json
-
-
-def check_without_extension() -> None:
-    """Verify that the base wheel runs without native code or an implicit fallback."""
-    assert util.find_spec("kvcs_native") is None
-    assert all("; extra ==" in requirement for requirement in metadata.requires("kvcs") or [])
-    expect_core_error(lambda: project_snapshot(Snapshot(), revision="root"), "NATIVE_UNAVAILABLE")
-    with KvcsRepository.init_backend(
-        InMemoryLedgerBackend(), work_id="native-wheel-test", edition_key="synthetic"
-    ) as repository:
-        assert project_state(repository).applied_commit_ids
-    try:
-        replay_json(b"{}")
-    except NativeReplayUnavailableError:
-        return
-    raise AssertionError("Explicit native replay did not report the missing extension")
+from kvcs_core.native import NativeReplayError, replay_json
+from kvcs_core.ops import add_assertion, add_entity, make_source_span
 
 
 def expect_core_error(call, code: str) -> None:
@@ -88,11 +79,33 @@ def check_typed_api() -> None:
     print("Typed Python API: append validation, historical replay, evidence and horizon passed")
 
 
+def check_full_repository_via_rust() -> None:
+    """Verify full repository operations route unconditionally through the Rust extension."""
+    assert util.find_spec("kvcs_native") is not None
+    span = make_source_span("doc:1", "blk:1", 0, 5, quote="hello")
+    with KvcsRepository.init_backend(
+        InMemoryLedgerBackend(), work_id="native-full-test", edition_key="synthetic"
+    ) as repo:
+        assert repo.stage_ops(
+            [
+                add_entity("ent:1", "PERSON", evidence=span),
+                add_assertion("ent:1", "LIVES_IN", "Paris", assertion_id="ast:1", evidence=span),
+            ]
+        ).ok
+        repo.commit(message="init", reveal_ordinal=1, reveal_char_end=5)
+        state = project_state(repo)
+        assert "ent:1" in state.entities
+        assert "ast:1" in state.assertions
+        assert compute_tms_impact_set(repo, premise_kind="assertion", premise_id="ast:1")
+        assert run_doctor(repo, check_horizons=True).ok
+
+
 def check_with_extension(fixtures: Path) -> None:
-    """Compare installed native replay against every shared golden vector."""
-    files = metadata.files("kvcs-native") or []
+    """Compare installed Rust-backed kvcs wheel against every shared golden vector."""
+    assert util.find_spec("kvcs_native") is not None
+    files = metadata.files("kvcs") or []
     for name in ("LICENSE", "NOTICE"):
-        assert any(path.parent.name == "licenses" and path.name == name for path in files)
+        assert any(path.name == name for path in files)
     vectors = [json.loads(line) for line in fixtures.read_text(encoding="utf-8").splitlines()]
     assert vectors
     for vector in vectors:
@@ -117,13 +130,18 @@ def check_with_extension(fixtures: Path) -> None:
             raise AssertionError(f"Expected {code}")
     assert replay_json(vector["input_json"].encode("utf-8")).state_hash == vector["state_hash"]
     check_typed_api()
+    check_full_repository_via_rust()
     print(
-        f"CPython {sys.version.split()[0]}: {len(vectors)} native vectors and 2 rejections passed"
+        f"CPython {sys.version.split()[0]}: {len(vectors)} vectors, 2 rejections, full repo passed"
     )
 
 
+def main() -> None:
+    """Run compiled wheel native checks."""
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: check_native.py <replay-v1.json>")
+    check_with_extension(Path(sys.argv[1]))
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--without-extension"]:
-        check_without_extension()
-    else:
-        check_with_extension(Path(sys.argv[1]))
+    main()

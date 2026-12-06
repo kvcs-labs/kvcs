@@ -171,7 +171,7 @@ def test_pyproject_metadata_and_zero_runtime_deps() -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project = data["project"]
-    assert project["version"] == "0.0.4"
+    assert project["version"] == "0.0.5"
     assert project["dependencies"] == []
     extras = project["optional-dependencies"]
     assert extras["neo4j"] == ["neo4j>=5.27"]

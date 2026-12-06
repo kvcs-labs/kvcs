@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import secrets
 import threading
 import time
-from collections.abc import Mapping
 from typing import Any
+
+import kvcs_native
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _ULID_LOCK = threading.Lock()
@@ -46,27 +45,19 @@ def new_ulid(timestamp_ms: int | None = None) -> str:
         return f"{ts_part}{rand_part}"
 
 
-def _json_default(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return dict(value)
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
 def canonical_json(obj: Any) -> str:
     """Serialize *obj* to canonical deterministic JSON with sorted keys and tight separators."""
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=_json_default,
-    )
+    try:
+        return kvcs_native.canonical_json_native(obj)
+    except ValueError as exc:
+        raise TypeError(str(exc)) from exc
 
 
 def sha256_hex(data: str | bytes) -> str:
     """Return lowercase hexadecimal SHA-256 digest for *data*."""
-    raw = data.encode("utf-8") if isinstance(data, str) else data
-    return hashlib.sha256(raw).hexdigest()
+    if not isinstance(data, (str, bytes)):
+        raise TypeError("data must be str or bytes")
+    return kvcs_native.sha256_hex_native(data)
 
 
 def make_mention_id(doc_id: str, block_id: str, char_start: int, char_end: int) -> str:
@@ -84,8 +75,7 @@ def make_mention_id(doc_id: str, block_id: str, char_start: int, char_end: int) 
             f"Invalid mention span: doc={doc_id!r}, block={block_id!r}, "
             f"start={char_start}, end={char_end}"
         )
-    digest = sha256_hex(f"mention:v2:{doc_id}:{block_id}:{char_start}:{char_end}")
-    return f"mnt_{digest[:24]}"
+    return kvcs_native.make_mention_id_native(doc_id, block_id, char_start, char_end)
 
 
 def document_version_key(doc_id: str, version: str) -> str:
@@ -99,7 +89,7 @@ def document_version_key(doc_id: str, version: str) -> str:
         raise ValueError("doc_id must be non-empty")
     if not version:
         raise ValueError("version must be non-empty")
-    return f"docver:{doc_id}@{version}"
+    return kvcs_native.document_version_key_native(doc_id, version)
 
 
 def make_legacy_spine_mention_id(
@@ -116,5 +106,6 @@ def make_legacy_spine_mention_id(
         raise ValueError(
             f"Invalid mention span: spine={spine_index}, start={char_start}, end={char_end}"
         )
-    digest = sha256_hex(f"mention:v1:{edition_key}:{spine_index}:{char_start}:{char_end}")
-    return f"mnt_{digest[:24]}"
+    return kvcs_native.make_legacy_spine_mention_id_native(
+        edition_key, spine_index, char_start, char_end
+    )

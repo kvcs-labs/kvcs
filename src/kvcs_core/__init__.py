@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Domain-agnostic Knowledge Version Control System (KVCS) kernel (ADR-044)."""
 
+import kvcs_native as kvcs_native  # Mandatory compiled Rust extension (zero Python fallback)
+
 from kvcs_core import (
     backends,
     compression,
