@@ -11,6 +11,7 @@ pub mod projector;
 pub mod qcce;
 pub mod tms;
 pub mod types;
+pub use serde;
 pub use serde_json;
 
 use std::collections::{BTreeMap, BTreeSet};

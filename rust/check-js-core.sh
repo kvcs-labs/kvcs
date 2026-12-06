@@ -14,3 +14,5 @@ bun add --ignore-scripts --registry http://127.0.0.1:1 "$archive"
 fixtures="$root/rust/crates/kvcs-kernel/tests/fixtures/replay-v1.json"
 node js-core.mjs "$fixtures"
 bun js-core.mjs "$fixtures"
+node --input-type=module -e 'import assert from "node:assert/strict"; import { loadCore } from "@kvcs/core"; const core = await loadCore(); using e = core.createEngine({ repoId: "r", editionKey: "e" }); assert.equal(core.sha256Hex("abc").length, 64); e.insertCommit({ commitId: "c0", revealOrdinal: 0, refName: "refs/heads/main", ops: [] }); assert.equal(e.resolveRevision("HEAD"), "c0");'
+bun --eval 'import assert from "node:assert/strict"; import { loadCore } from "@kvcs/core"; const core = await loadCore(); using e = core.createEngine({ repoId: "r", editionKey: "e" }); assert.equal(core.sha256Hex("abc").length, 64); e.insertCommit({ commitId: "c0", revealOrdinal: 0, refName: "refs/heads/main", ops: [] }); assert.equal(e.resolveRevision("HEAD"), "c0");'

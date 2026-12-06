@@ -1,7 +1,7 @@
 {
   "name": "@kvcs/core",
-  "version": "0.0.1",
-  "description": "Storage-independent KVCS validation and projection via WebAssembly",
+  "version": "0.0.2",
+  "description": "Zero-dependency Pure in-memory Sans-I/O KVCS knowledge engine (18-op DAG, Horizon, TMS, QCCE, Doctor, Explain) powered by WebAssembly",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -21,6 +21,7 @@
     "index.d.ts",
     "kvcs_wasm.js",
     "kvcs_wasm_bg.wasm",
+    "README.md",
     "NOTICE"
   ],
   "publishConfig": {
